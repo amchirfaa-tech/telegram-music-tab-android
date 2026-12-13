@@ -1,0 +1,4 @@
+* text=auto
+# The patch must stay byte-exact for git apply, whatever the checkout's line endings.
+*.patch -text
+*.png binary
