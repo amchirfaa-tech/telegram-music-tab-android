@@ -1,0 +1,4 @@
+# Builds and signing material never belong here: the APK carries the builder's api_hash.
+*.apk
+*.keystore
+local.properties

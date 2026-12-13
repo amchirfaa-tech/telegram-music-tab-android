@@ -1,0 +1,105 @@
+/*
+ * Music tab concept for Telegram for Android.
+ * It is licensed under GNU GPL v. 2 or later, like the rest of the app.
+ */
+
+package org.telegram.messenger.music;
+
+import static org.junit.Assert.assertArrayEquals;
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertTrue;
+
+import org.junit.Test;
+
+import java.util.Arrays;
+
+/** The control messages' data: what one phone writes, every other phone must read back the same. */
+public class MusicCloudTest {
+
+    @Test
+    public void readsTheCard() {
+        final MusicCloud.Control c = MusicCloud.parseQuery("v=1&a=card&c=123&e=%F0%9F%8E%89&h=268.350");
+        assertNotNull(c);
+        assertEquals(MusicCloud.Control.CARD, c.kind);
+        assertEquals("🎉", c.emoji);
+        assertEquals(268, c.hue1);
+        assertEquals(350, c.hue2);
+    }
+
+    @Test
+    public void orderRoundTrips() {
+        final String encoded = MusicCloud.encodeIds(Arrays.asList(5, 70, 1300, 2_000_000_000));
+        assertEquals("5.1y.104." + Integer.toString(2_000_000_000, 36), encoded);
+        assertArrayEquals(new int[]{5, 70, 1300, 2_000_000_000}, MusicCloud.decodeIds(encoded));
+        final MusicCloud.Control c = MusicCloud.parseQuery("v=1&a=order&c=9&t=1700000000123&o=" + encoded);
+        assertNotNull(c);
+        assertEquals(MusicCloud.Control.ORDER, c.kind);
+        assertEquals(1700000000123L, c.t);
+        assertArrayEquals(new int[]{5, 70, 1300, 2_000_000_000}, c.order);
+    }
+
+    @Test
+    public void readsASession() {
+        final MusicCloud.Control c = MusicCloud.parseQuery("v=1&a=live&c=9&t=1700000000123&m=42&p=61500&s=1");
+        assertNotNull(c);
+        assertEquals(MusicCloud.Control.LIVE, c.kind);
+        assertEquals(42, c.song);
+        assertEquals(61500, c.positionMs);
+        assertTrue(c.playing);
+        assertFalse(c.ended);
+        assertEquals(1700000000123L, c.t);
+
+        final MusicCloud.Control ended = MusicCloud.parseQuery("v=1&a=live&c=9&t=1700000000999&x=1");
+        assertNotNull(ended);
+        assertTrue(ended.ended);
+        assertFalse(ended.playing);
+    }
+
+    @Test
+    public void ignoresWhatItDoesNotKnow() {
+        assertNull(MusicCloud.parseQuery("v=2&a=card"));
+        assertNull(MusicCloud.parseQuery("v=1"));
+        assertNull(MusicCloud.parseQuery("v=1&a=poll"));
+        assertNull(MusicCloud.parseQuery(""));
+        // A damaged id is skipped, the rest still read.
+        assertArrayEquals(new int[]{5, 7}, MusicCloud.decodeIds("5.!!.7"));
+        assertArrayEquals(new int[0], MusicCloud.decodeIds(null));
+    }
+
+    @Test
+    public void readsArtistAndTitleFromChannelCaptions() {
+        final MusicLibrary.Track track = new MusicLibrary.Track();
+        track.title = "SHUKRI JAMAL";
+        track.performer = "Join @New_Afaan_oromo_music Telegram channel for more musics";
+        final String caption = "👤 Artist: SHUKRI JAMAL\n🎧 Title: BAAZUQAA\n💾 Size: 4.8MB\n@New_Afaan_oromo_music ⬅️ JOIN & SHARE";
+        assertTrue(MusicLibrary.applyCaptionTags(track, caption));
+        assertEquals("SHUKRI JAMAL", track.performer);
+        assertEquals("BAAZUQAA", track.title);
+        assertEquals("SHUKRI JAMAL", track.artistName());
+
+        // Real tags win over the caption, and a caption without an artist changes nothing.
+        final MusicLibrary.Track tagged = new MusicLibrary.Track();
+        tagged.title = "Lighthouse";
+        tagged.performer = "Midnight Atlas";
+        assertFalse(MusicLibrary.applyCaptionTags(tagged, "Artist: Someone else\nTitle: Other"));
+        assertEquals("Lighthouse", tagged.title);
+        final MusicLibrary.Track plain = new MusicLibrary.Track();
+        plain.title = "Song";
+        assertFalse(MusicLibrary.applyCaptionTags(plain, "Listen to this one!"));
+        assertEquals("Song", plain.title);
+    }
+
+    @Test
+    public void cleansChannelAdsFromArtists() {
+        assertNull(MusicLibrary.cleanArtist("Join @New_Afaan_oromo_music Telegram channel"));
+        assertNull(MusicLibrary.cleanArtist("t.me/somechannel"));
+        assertNull(MusicLibrary.cleanArtist("  "));
+        assertNull(MusicLibrary.cleanArtist(null));
+        assertEquals("Maal Mallisa", MusicLibrary.cleanArtist("Maal Mallisa @B2mvcd"));
+        assertEquals("Nova Lane", MusicLibrary.cleanArtist("Nova Lane"));
+        assertEquals("Ali Birra", MusicLibrary.cleanArtist(" Ali Birra "));
+    }
+}

@@ -1,0 +1,95 @@
+# 🎵 Music Tab for Telegram Android
+
+Telegram already carries a lot of people's music in channels, groups and Saved Messages. This patch adds a **Music** tab that turns those songs into a library, with playlists you can share, edit together and listen to in sync — with real people and real groups, on today's Telegram.
+
+![The Music tab and a shared playlist in Telegram for Android](screenshots/music-tab.png)
+
+## How it works
+
+1. **Music takes the Settings tab's place** in the bottom bar, in both layouts Telegram uses: News, Chats, Music and Profile for Premium users who have the News tab, and Chats, Contacts, Music and Profile for everyone else. Settings stays complete one tap away on the Profile tab, and a one-time hint says so.
+2. **The Music tab** shows All, Playlists, Artists and Albums, with search. **Add** brings songs in from chats and channels, Saved Messages or files on the phone. Chat songs come from Telegram's own music search (`messages.search` with `inputMessagesFilterMusic`), and Music keeps a link to each original message, so nothing is uploaded again. Channel ads that music channels stamp into the artist tag ("Join @channel …") are not shown as artists.
+3. **A playlist opens as a 50/50 split.** The player sits on top: play/pause, seek back and forward 10 s, previous and next, and the members floating around the cover with their Telegram photos. The tracklist sits below: tap a song to play it, drag the handle to reorder.
+4. **Playback is the app's own `MediaController`**, so the music bar in chats, the notification and background playback all keep working.
+
+<p>
+  <img src="screenshots/add-music.png" width="32%" alt="The Add music sheet: chats and channels, Saved Messages or files on this phone">
+  <img src="screenshots/add-from-phone.png" width="32%" alt="Picking songs to add">
+  <img src="screenshots/group-chat.png" width="32%" alt="The playlist's group chat: the pinned card, the songs and a Listening Together line">
+</p>
+
+### Sharing, on real groups
+
+Telegram has no server API for shared playlists yet, so a shared playlist lives in a **group chat**:
+
+- **Add member** on a playlist makes a group for it (or **Share to group** uses one of your groups), and the people are added with Telegram's own add-members screen. The playlist's members are the group's members.
+- **The playlist's songs are the group's music.** Songs are forwarded into the group, so nothing is uploaded again and the source channel is credited. Anyone can add a song from any Telegram app by forwarding it to the group.
+- The Music tab keeps three kinds of small **control messages** in the group, sent once and then edited in place. Their data rides in a `tg://music` link, and `#sharedplaylist` lets the app find them with Telegram's search:
+  - a **card**, pinned, that marks the group as a playlist;
+  - the **order**: each member who reorders keeps one message with the whole order, and the newest wins;
+  - **Listening Together**: the host keeps one message with the session clock (song, position, playing, time). Listeners join exactly where the host is and stay in sync, and react to it with 🔥 so everyone sees who is listening.
+- **Reactions** on the song playing are real Telegram reactions on its message in the group.
+- Other members' copies of the app find the playlist in their groups and show it in Music. Tapping a playlist's link in the chat opens it in Music.
+- People on the official app see an ordinary group: the songs, the pinned card and a readable line for each session or reorder.
+
+The logic a server would also need is in plain, tested Java: the session clock math, drift correction, and conflict-free ordering with fractional ranks, ported from the [web prototype](https://github.com/amchirfaa-tech/telegram-music-feature). Its [`docs/music-api.tl`](https://github.com/amchirfaa-tech/telegram-music-feature/blob/main/docs/music-api.tl) proposes the MTProto API that would replace the control messages.
+
+This is an unofficial concept for Telegram's [@designers](https://t.me/designers) channel.
+
+## Try it
+
+Apply [`music-tab.patch`](music-tab.patch) to [Telegram-Android](https://github.com/TelegramMessenger/Telegram-Android) at the base commit `4a0740dc` (version 13.4.6), then follow the [upstream build requirements](https://github.com/TelegramMessenger/Telegram-Android#compilation-guide): Android Studio 2025.1.4 or newer, SDK 36, NDK 27.2.12479018 and CMake 3.22.1.
+
+```sh
+git clone --recursive --shallow-submodules https://github.com/TelegramMessenger/Telegram-Android.git
+cd Telegram-Android
+git fetch --depth 1 origin 4a0740dc2a41e53bbb563eee9dafdcf3999bb8d7
+git checkout 4a0740dc2a41e53bbb563eee9dafdcf3999bb8d7
+git submodule update --init --recursive --depth 1
+git apply /path/to/music-tab.patch
+```
+
+Put your own `api_id` and `api_hash` from [my.telegram.org](https://my.telegram.org) in `TMessagesProj/src/main/java/org/telegram/messenger/BuildVars.java`, as the upstream guide says. Then build for one ABI: `arm64-v8a` for a phone, `x86_64` for an emulator.
+
+```sh
+./gradlew :TMessagesProj_App:assembleAfatDebug -Pandroid.injected.build.abi=arm64-v8a -Pandroid.injected.testOnly=false
+```
+
+The APK is `TMessagesProj_App/build/intermediates/apk/afat/debug/app.apk`. Its package is `org.telegram.messenger.beta`, so it installs next to the official app instead of replacing it: copy it to the phone and open it, or use `adb install -r app.apk`. The first build compiles Telegram's native code, about 25 minutes per ABI on an 8-core laptop; later builds take 2 to 4 minutes.
+
+**On Windows**, upstream ships no `gradlew.bat`, so run the wrapper with Java directly. If the clone's path contains a space, map it to a drive letter first:
+
+```powershell
+subst T: "C:\path\to\Telegram-Android"
+cd T:\
+java -classpath gradle\wrapper\gradle-wrapper.jar org.gradle.wrapper.GradleWrapperMain :TMessagesProj_App:assembleAfatDebug -Pandroid.injected.build.abi=arm64-v8a -Pandroid.injected.testOnly=false
+```
+
+**Signing in.** Sign in with your normal account. Debug builds also offer Telegram's [test servers](https://core.telegram.org/api/auth#test-accounts), but when this was tested in December 2026 they rejected the documented login codes. To try Listening Together, sign in on two phones (or add your second account in the app's account switcher), share a playlist with that account, and tap **Listen together** on one phone and **Join** on the other.
+
+Tested on an Android 14 emulator with real accounts: songs from Saved Messages and a public music channel, a playlist shared with a second account, the playlist found again from its group alone, reordering, reactions and hosting a session.
+
+## What the patch changes
+
+| File | Lines | Change |
+| --- | --- | --- |
+| `ui/MainTabsActivity.java` | +65 −13 | Music in the Settings tab's place in both tab layouts, using Telegram's existing Music tab icon; the "Settings moved to Profile" hint |
+| `ui/LaunchActivity.java` | +11 | `tg://music` links in chats open the playlist in Music, joining a session |
+| `messenger/MediaController.java` | +69 −2 | `setPlaylistInOrder` and `updatePlaylistInOrder`: play a list in its own order and follow reordering without restarting the song |
+| `res/values/strings.xml` | +138 | The feature's English strings |
+| `messenger/music/` (6 new files) | 4,037 | `MusicCloud` (sharing on groups: control messages, discovery, sessions), `MusicLibrary` (library and playlists), `MusicPlayer` (playback, hosting and following), `MusicRanks`, `MusicSync`, `MusicSearch` |
+| `ui/Music/` (13 new files) | 5,389 | The Music tab, the playlist screen with its stage and member bubbles, the song picker, the Add sheet, the new playlist dialog, artist and album pages |
+| `src/test/.../music/` (4 new files) | 360 | 23 JUnit tests for ranks, sync, search, the control messages and artist cleanup: `./gradlew :TMessagesProj:testDebugUnitTest --tests "org.telegram.messenger.music.*"` |
+
+In all, 27 files and about 10,000 lines. The changed and new Java files are also included under [`TMessagesProj/`](TMessagesProj) for browsing; the strings are in the patch.
+
+## Limits
+
+- A shared playlist needs a group, and the control messages show in it as short lines. A server API would hide them, keep presence without reactions and allow playlists without a group.
+- Listening Together keeps members within about a second, using the phones' network clocks; a session whose host stops editing it for 12 minutes counts as over.
+- Members can edit a control message for 48 hours; after that the app posts a new one.
+- If you turned on the Calls tab, it keeps the third place and Music is hidden, as Settings was.
+- The strings are English only.
+
+## License
+
+Source code and patch are available under [GPL-2.0-or-later](LICENSE), like Telegram for Android. Telegram and its existing artwork are credited to their respective owners.
