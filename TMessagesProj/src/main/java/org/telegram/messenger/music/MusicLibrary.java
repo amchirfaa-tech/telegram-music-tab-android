@@ -175,8 +175,6 @@ public class MusicLibrary {
         /** This user's own control messages in the group, edited in place. */
         public int myOrderMsgId;
         public int myLiveMsgId;
-        /** The session message this user reacted to while following. */
-        public int followMsgId;
 
         public boolean isShared() {
             return chatId != 0;

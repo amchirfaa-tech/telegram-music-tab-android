@@ -20,9 +20,9 @@ import java.util.List;
  * notification and the media session. It knows what is playing (the library, a playlist, an artist or an album) and
  * keeps a playing playlist in step with its order.
  * <p>
- * Listening Together: when the user hosts, their play, pause, seek and skip go to the group through
- * {@link MusicCloud}; when they follow someone's session, playback lands where the host is and stays there. Using the
- * controls while following means listening on one's own again.
+ * Listening Together: everyone in a session controls it. Whatever a listener plays, pauses, seeks or skips goes to the
+ * group through {@link MusicCloud}, and every other listener's playback follows, landing where the music is and
+ * staying there.
  */
 public class MusicPlayer implements NotificationCenter.NotificationCenterDelegate, MusicLibrary.Listener, MusicCloud.Listener {
 
@@ -64,9 +64,13 @@ public class MusicPlayer implements NotificationCenter.NotificationCenterDelegat
         return player;
     }
 
-    /** How far a listener may drift from the host before playback is moved back, in seconds. */
+    /** How far a listener may drift from the session before playback is moved back, in seconds. */
     private static final double MAX_DRIFT = 1.2;
+    /** How far a listener's own playback must be from the session before it counts as their own control, in seconds. */
+    private static final double DEVIATION = 5.0;
     private static final long DRIFT_CHECK_MS = 3000;
+    /** How long player events count as the result of a control the user just used, or of following the session. */
+    private static final long EVENT_WINDOW_MS = 2500;
 
     public final int currentAccount;
     private final MusicLibrary library;
@@ -76,8 +80,8 @@ public class MusicPlayer implements NotificationCenter.NotificationCenterDelegat
     private final ArrayList<MusicLibrary.Track> queue = new ArrayList<>();
     private final ArrayList<MessageObject> queueMessages = new ArrayList<>();
     private boolean observing;
-    /** Player events until then come from following the host, not from the user. */
     private long syncingUntil;
+    private long userActionUntil;
     private long lastDriftCheck;
 
     private MusicPlayer(int account) {
@@ -113,8 +117,18 @@ public class MusicPlayer implements NotificationCenter.NotificationCenterDelegat
         cloud.start();
     }
 
+    /** Player events until then come from following the session, not from the user. */
     private boolean syncing() {
         return SystemClock.elapsedRealtime() < syncingUntil;
+    }
+
+    /** Player events until then come from a control the user just used here. */
+    private boolean userActing() {
+        return SystemClock.elapsedRealtime() < userActionUntil;
+    }
+
+    private void markUserAction() {
+        userActionUntil = SystemClock.elapsedRealtime() + EVENT_WINDOW_MS;
     }
 
     @Override
@@ -135,14 +149,13 @@ public class MusicPlayer implements NotificationCenter.NotificationCenterDelegat
                     leave(p);
                 }
             } else if (id == NotificationCenter.messagePlayingDidReset && p != null && !syncing()) {
+                // The player was closed.
                 leave(p);
             }
         } else if (p != null && (id == NotificationCenter.messagePlayingDidStart || id == NotificationCenter.messagePlayingPlayStateChanged || id == NotificationCenter.messagePlayingDidSeek)) {
-            if (cloud.isHosting(p)) {
-                cloud.publish(p, sessionClock(p, null));
-            } else if (cloud.isFollowing(p) && !syncing() && id == NotificationCenter.messagePlayingPlayStateChanged && MediaController.getInstance().isMessagePaused()) {
-                // Paused from the notification or a headset while following: the user is on their own now.
-                cloud.stopFollowing(p);
+            final boolean user = userActing();
+            if (user || !syncing()) {
+                maybePublish(p, user);
             }
         }
         notifyListeners();
@@ -154,13 +167,10 @@ public class MusicPlayer implements NotificationCenter.NotificationCenterDelegat
         }
     }
 
-    /** The shared playlist this phone hosts or follows right now, if any. */
+    /** The shared playlist this phone listens together in, while its queue is the one playing. */
     private MusicLibrary.Playlist sessionPlaylist() {
-        if (context == null || !context.startsWith("playlist:")) {
-            return null;
-        }
-        final MusicLibrary.Playlist p = library.getPlaylist(context.substring("playlist:".length()));
-        return p != null && (cloud.isHosting(p) || cloud.isFollowing(p)) ? p : null;
+        final MusicLibrary.Playlist p = cloud.sessionPlaylist();
+        return p != null && playlistContext(p.id).equals(context) ? p : null;
     }
 
     // ------------------------------------------------------------------ state
@@ -234,10 +244,15 @@ public class MusicPlayer implements NotificationCenter.NotificationCenterDelegat
 
     /**
      * Plays {@code tracks} in order from {@code start} (null: the first), {@code positionSec} into it. The song goes on
-     * without a restart if it is already the one playing.
+     * without a restart if it is already the one playing. In a session, this is the user's choice for everyone.
      */
     public boolean play(String ctx, List<MusicLibrary.Track> tracks, MusicLibrary.Track start, double positionSec) {
-        userTookControl();
+        final MusicLibrary.Playlist session = cloud.sessionPlaylist();
+        if (session != null && !playlistContext(session.id).equals(ctx)) {
+            // Something else from Music: the user listens on their own now.
+            leave(session);
+        }
+        markUserAction();
         return playInternal(ctx, tracks, start, positionSec);
     }
 
@@ -279,24 +294,13 @@ public class MusicPlayer implements NotificationCenter.NotificationCenterDelegat
         return result;
     }
 
-    /** The user used a control: if they were following a session, they listen on their own from here. */
-    private void userTookControl() {
-        if (context == null || !context.startsWith("playlist:")) {
-            return;
-        }
-        final MusicLibrary.Playlist p = library.getPlaylist(context.substring("playlist:".length()));
-        if (cloud.isFollowing(p)) {
-            cloud.stopFollowing(p);
-        }
-    }
-
     public void togglePlayPause() {
         final MediaController mc = MediaController.getInstance();
         final MessageObject playing = mc.getPlayingMessageObject();
         if (!isOurs() || playing == null) {
             return;
         }
-        userTookControl();
+        markUserAction();
         if (mc.isMessagePaused()) {
             mc.playMessage(playing);
         } else {
@@ -310,7 +314,7 @@ public class MusicPlayer implements NotificationCenter.NotificationCenterDelegat
         if (!isOurs() || playing == null) {
             return;
         }
-        userTookControl();
+        markUserAction();
         final double duration = duration();
         double target = position() + seconds;
         target = Math.max(0, duration > 0 ? Math.min(duration - 0.5, target) : target);
@@ -321,21 +325,21 @@ public class MusicPlayer implements NotificationCenter.NotificationCenterDelegat
         final MediaController mc = MediaController.getInstance();
         final MessageObject playing = mc.getPlayingMessageObject();
         if (isOurs() && playing != null) {
-            userTookControl();
+            markUserAction();
             mc.seekToProgress(playing, progress);
         }
     }
 
     public void next() {
         if (isOurs()) {
-            userTookControl();
+            markUserAction();
             MediaController.getInstance().playNextMessage();
         }
     }
 
     public void previous() {
         if (isOurs()) {
-            userTookControl();
+            markUserAction();
             MediaController.getInstance().playPreviousMessage();
         }
     }
@@ -381,7 +385,7 @@ public class MusicPlayer implements NotificationCenter.NotificationCenterDelegat
     // ------------------------------------------------------------------ Listening Together
 
     public boolean isTogether(MusicLibrary.Playlist p) {
-        return cloud.isHosting(p) || cloud.isFollowing(p);
+        return cloud.inSession(p);
     }
 
     /** Listening in sync with the session right now. */
@@ -395,7 +399,7 @@ public class MusicPlayer implements NotificationCenter.NotificationCenterDelegat
         return s == null ? null : MusicSync.positionAt(s.clock, cloud.now(), library.syncOrder(p));
     }
 
-    /** The host's state right now, for the session message. */
+    /** This phone's state right now, as a session clock. */
     MusicSync.Clock sessionClock(MusicLibrary.Playlist p, MusicSync.Clock fallback) {
         final MusicLibrary.Item item = currentItem(p);
         if (item == null || !isPlayingContext(playlistContext(p.id))) {
@@ -405,17 +409,27 @@ public class MusicPlayer implements NotificationCenter.NotificationCenterDelegat
     }
 
     /**
-     * Listens together: follows the session someone else is hosting, landing exactly where they are, or starts one the
-     * others can join. Returns the session followed, or null when the user is the host.
+     * Listens together: joins the session if there is one, landing exactly where the music is, or starts one the others
+     * can join. Returns the session joined, or null when the user started it.
      */
     public MusicCloud.Session join(MusicLibrary.Playlist p) {
         if (p == null || !p.isShared()) {
             return null;
         }
         final MusicCloud.Session s = cloud.activeSession(p);
-        if (s != null && !library.isMe(s.hostId)) {
-            cloud.startFollowing(p, s);
+        cloud.join(p);
+        if (s != null) {
             syncTo(p, s, true);
+            if (library.isMe(s.hostId)) {
+                // The user's own last state, from before they left: they carry the session on.
+                final MusicSync.Position at = MusicSync.positionAt(s.clock, cloud.now(), library.syncOrder(p));
+                if (at != null) {
+                    cloud.publish(p, new MusicSync.Clock(at.key, at.position, s.clock.playing, cloud.now()));
+                }
+                notifyListeners();
+                return null;
+            }
+            notifyListeners();
             return s;
         }
         if (!isPlayingContext(playlistContext(p.id))) {
@@ -431,21 +445,15 @@ public class MusicPlayer implements NotificationCenter.NotificationCenterDelegat
             }
             clock = new MusicSync.Clock(items.get(0).id, 0, true, cloud.now());
         }
-        cloud.startHosting(p, clock);
+        cloud.publish(p, clock);
         notifyListeners();
         return null;
     }
 
-    /** Keeps playing on one's own: hosting ends for the others, or following stops. */
+    /** Keeps playing on one's own: the others go on without this user. */
     public void leave(MusicLibrary.Playlist p) {
-        if (p == null) {
-            return;
-        }
-        if (cloud.isHosting(p)) {
-            cloud.stopHosting(p);
-        }
-        if (cloud.isFollowing(p)) {
-            cloud.stopFollowing(p);
+        if (p != null) {
+            cloud.leave(p);
         }
         notifyListeners();
     }
@@ -463,21 +471,43 @@ public class MusicPlayer implements NotificationCenter.NotificationCenterDelegat
         return null;
     }
 
+    /**
+     * Sends this phone's state to the session when the user changed it here: with a control just used, or by playing
+     * something that differs from the session. The one who controlled last keeps the session up to date as songs end.
+     */
+    private void maybePublish(MusicLibrary.Playlist p, boolean force) {
+        final MusicSync.Clock mine = sessionClock(p, null);
+        if (mine == null) {
+            return;
+        }
+        final MusicCloud.Session s = cloud.activeSession(p);
+        if (force || s == null || library.isMe(s.hostId)) {
+            cloud.publish(p, mine);
+            return;
+        }
+        final MusicSync.Position target = MusicSync.positionAt(s.clock, cloud.now(), library.syncOrder(p));
+        final boolean same = target != null && target.key.equals(mine.key) && s.clock.playing == mine.playing
+            && (!mine.playing || Math.abs(target.position - mine.position) < DEVIATION);
+        if (!same) {
+            cloud.publish(p, mine);
+        }
+    }
+
     @Override
     public void onSessionChanged(MusicLibrary.Playlist p) {
-        if (cloud.isFollowing(p)) {
+        if (cloud.inSession(p)) {
             final MusicCloud.Session s = cloud.activeSession(p);
-            if (s == null) {
-                // The host ended the session: the music goes on, on the user's own.
-                cloud.stopFollowing(p);
-            } else if (library.isMe(s.hostId)) {
-                cloud.stopFollowing(p);
-            } else {
-                if (s.messageId != p.followMsgId) {
-                    // Another member took over hosting: follow them instead.
-                    cloud.startFollowing(p, s);
-                }
+            if (s != null && !library.isMe(s.hostId) && !userActing()) {
+                // Someone else played, paused, sought or skipped last: everyone follows them.
                 syncTo(p, s, false);
+            }
+            cloud.keepPresence(p);
+            if (!cloud.hasLiveAuthor(p)) {
+                // Everyone with a session message left: the rest keep the session going from here.
+                final MusicSync.Clock mine = sessionClock(p, null);
+                if (mine != null) {
+                    cloud.publish(p, mine);
+                }
             }
         }
         notifyListeners();
@@ -495,7 +525,7 @@ public class MusicPlayer implements NotificationCenter.NotificationCenterDelegat
             return;
         }
         final MediaController mc = MediaController.getInstance();
-        syncingUntil = SystemClock.elapsedRealtime() + 2500;
+        syncingUntil = SystemClock.elapsedRealtime() + EVENT_WINDOW_MS;
         lastDriftCheck = SystemClock.elapsedRealtime();
         if (!isPlayingContext(playlistContext(p.id)) || currentTrack() != track) {
             playInternal(playlistContext(p.id), library.playlistTracks(p), track, target.position);
@@ -523,7 +553,7 @@ public class MusicPlayer implements NotificationCenter.NotificationCenterDelegat
 
     private void checkDrift() {
         final MusicLibrary.Playlist p = sessionPlaylist();
-        if (p == null || !cloud.isFollowing(p) || syncing()) {
+        if (p == null || syncing() || userActing()) {
             return;
         }
         final long t = SystemClock.elapsedRealtime();

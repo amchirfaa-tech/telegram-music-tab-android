@@ -37,6 +37,7 @@ import androidx.recyclerview.widget.LinearLayoutManager;
 import androidx.recyclerview.widget.RecyclerView;
 
 import org.telegram.messenger.AndroidUtilities;
+import org.telegram.messenger.ChatObject;
 import org.telegram.messenger.DialogObject;
 import org.telegram.messenger.LiteMode;
 import org.telegram.messenger.LocaleController;
@@ -435,6 +436,50 @@ public class MusicPlaylistActivity extends BaseFragment implements MusicLibrary.
             if (pendingJoin && !cloud.isLoading(playlist)) {
                 join();
             }
+            announceRemoteControl();
+        }
+    }
+
+    private long shownControllerId;
+    private String shownControllerSong;
+
+    private boolean isNextSong(String fromKey, String toKey) {
+        final List<MusicLibrary.Item> sorted = playlist.sortedItems();
+        for (int i = 0; i < sorted.size(); i++) {
+            if (sorted.get(i).id.equals(fromKey)) {
+                return sorted.get((i + 1) % sorted.size()).id.equals(toKey);
+            }
+        }
+        return false;
+    }
+
+    /** In a session, says who changed the song when someone else did: the music changed under the user's hands. */
+    private void announceRemoteControl() {
+        final MusicCloud.Session s = cloud.inSession(playlist) ? cloud.activeSession(playlist) : null;
+        if (s == null) {
+            shownControllerId = 0;
+            shownControllerSong = null;
+            return;
+        }
+        // Only a different song is news: not a pause or a seek, nor a song that ended and gave way to the next one.
+        final boolean changed = shownControllerSong != null && !s.clock.key.equals(shownControllerSong) && !isNextSong(shownControllerSong, s.clock.key);
+        shownControllerId = s.hostId;
+        shownControllerSong = s.clock.key;
+        if (!changed || library.isMe(s.hostId)) {
+            return;
+        }
+        final MusicLibrary.Item item = playlist.findItem(s.clock.key);
+        final MusicLibrary.Track track = item == null ? null : library.getTrack(item.trackKey);
+        final TLRPC.User user = getMessagesController().getUser(s.hostId);
+        if (track != null && user != null) {
+            BulletinFactory.of(this).createUsersBulletin(user, LocaleController.formatString(R.string.MusicTabRemotePlayed, MusicFormat.name(s.hostId), track.title)).show();
+        }
+    }
+
+    @Override
+    public void onCloudError(MusicLibrary.Playlist p, String text) {
+        if (isThis(p) && text != null) {
+            BulletinFactory.of(this).createSimpleBulletin(R.raw.error, text).show();
         }
     }
 
@@ -609,6 +654,12 @@ public class MusicPlaylistActivity extends BaseFragment implements MusicLibrary.
     }
 
     private void openMemberPicker() {
+        final TLRPC.Chat chat = getMessagesController().getChat(playlist.chatId);
+        if (chat != null && !ChatObject.canAddUsers(chat)) {
+            // Like any group: the owner decides whether members can add people.
+            BulletinFactory.of(this).createSimpleBulletin(R.raw.info, getString(R.string.MusicTabCantAddPeople)).show();
+            return;
+        }
         final Bundle args = new Bundle();
         args.putBoolean("addToGroup", true);
         args.putLong("chatId", playlist.chatId);

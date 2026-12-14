@@ -56,6 +56,15 @@ public class MusicCloudTest {
         assertNotNull(ended);
         assertTrue(ended.ended);
         assertFalse(ended.playing);
+
+        // Leaving keeps the last state, so the others can go on from it; a heartbeat counter changes nothing else.
+        final MusicCloud.Control left = MusicCloud.parseQuery("v=1&a=live&c=9&t=1700000000500&m=42&p=61500&s=1&x=1&h=3");
+        assertNotNull(left);
+        assertTrue(left.ended);
+        assertEquals(42, left.song);
+        assertEquals(61500, left.positionMs);
+        assertTrue(left.playing);
+        assertEquals(1700000000500L, left.t);
     }
 
     @Test

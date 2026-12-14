@@ -83,6 +83,10 @@ public class MusicCloud implements NotificationCenter.NotificationCenterDelegate
 
         default void onSongReaction(MusicLibrary.Playlist p, long userId, int messageId, String emoji) {
         }
+
+        /** Something the user did in a shared playlist could not be done, with a line to show them. */
+        default void onCloudError(MusicLibrary.Playlist p, String text) {
+        }
     }
 
     // ------------------------------------------------------------------ control messages
@@ -267,6 +271,8 @@ public class MusicCloud implements NotificationCenter.NotificationCenterDelegate
         boolean refreshing;
         /** Reactions already seen per song message, to animate only new ones. */
         final HashMap<Integer, HashSet<String>> seenReactions = new HashMap<>();
+        /** Session messages this user reacted to with {@link #PRESENCE}. */
+        final HashSet<Integer> reacted = new HashSet<>();
     }
 
     // ------------------------------------------------------------------ instance
@@ -295,11 +301,13 @@ public class MusicCloud implements NotificationCenter.NotificationCenterDelegate
     private long lastDiscover;
     private final HashSet<Long> checkingChats = new HashSet<>();
 
-    /** The playlist this phone hosts Listening Together in, and the one it follows; 0 for none. */
-    private long hostingChatId;
-    private long followingChatId;
+    /** The playlist this phone listens together in (its group), 0 for none. */
+    private long sessionChatId;
+    /** The state waiting to be sent, and the last one sent (for heartbeats and for leaving). */
     private MusicSync.Clock pendingClock;
+    private MusicSync.Clock lastPublished;
     private long lastPublish;
+    private int beats;
 
     private MusicCloud(int account) {
         currentAccount = account;
@@ -417,7 +425,7 @@ public class MusicCloud implements NotificationCenter.NotificationCenterDelegate
                 return;
             }
             library.makeShared(p, chat.id);
-            final long chatId = chat.id;
+            allowMembersToInvite(chat);
             sendCard(p, () -> postSongs(p, tracks, failed -> {
                 refresh(p, true);
                 done.run(failed > 0 ? "PARTLY:" + failed : null);
@@ -451,6 +459,57 @@ public class MusicCloud implements NotificationCenter.NotificationCenterDelegate
                 }
                 AndroidUtilities.runOnUIThread(() -> loadMembers(p, null), 1500);
             });
+        }
+    }
+
+    /**
+     * Groups made through the API do not let members add people; a playlist's group works like any group, where they can
+     * unless the owner turns it off. Changes only that one right.
+     */
+    private void allowMembersToInvite(TLRPC.Chat chat) {
+        if (chat == null || !chat.creator || chat.default_banned_rights == null || !chat.default_banned_rights.invite_users) {
+            return;
+        }
+        final TLRPC.TL_chatBannedRights rights = copyRights(chat.default_banned_rights);
+        if (rights != null) {
+            rights.invite_users = false;
+            mc().setDefaultBannedRole(chat.id, rights, ChatObject.isChannel(chat), null);
+        }
+    }
+
+    /** For a group the Music tab made for this user before members could add people: once, not after the owner changes it. */
+    private void maybeAllowInvites(MusicLibrary.Playlist p) {
+        final TLRPC.Chat chat = getChat(p);
+        final Runtime rt = runtime(p.chatId);
+        if (chat == null || !chat.creator || rt.card == null || rt.card.fromId != me()) {
+            return;
+        }
+        final android.content.SharedPreferences prefs = MessagesController.getMainSettings(currentAccount);
+        final String key = "music_invite_" + p.chatId;
+        if (!prefs.getBoolean(key, false)) {
+            prefs.edit().putBoolean(key, true).apply();
+            allowMembersToInvite(chat);
+        }
+    }
+
+    private static TLRPC.TL_chatBannedRights copyRights(TLRPC.TL_chatBannedRights rights) {
+        try {
+            final org.telegram.tgnet.SerializedData out = new org.telegram.tgnet.SerializedData(rights.getObjectSize());
+            rights.serializeToStream(out);
+            final org.telegram.tgnet.SerializedData in = new org.telegram.tgnet.SerializedData(out.toByteArray());
+            final TLRPC.TL_chatBannedRights copy = TLRPC.TL_chatBannedRights.TLdeserialize(in, in.readInt32(false), false);
+            out.cleanup();
+            in.cleanup();
+            return copy;
+        } catch (Exception e) {
+            FileLog.e(e);
+            return null;
+        }
+    }
+
+    private void notifyError(MusicLibrary.Playlist p, String text) {
+        for (Listener l : new ArrayList<>(listeners)) {
+            l.onCloudError(p, text);
         }
     }
 
@@ -536,6 +595,11 @@ public class MusicCloud implements NotificationCenter.NotificationCenterDelegate
 
     /** Adds songs to a shared playlist by posting them to its group. Returns how many will be posted. */
     public int addSongs(MusicLibrary.Playlist p, List<MusicLibrary.Track> tracks, Utilities.Callback<Integer> done) {
+        final TLRPC.Chat chat = getChat(p);
+        if (chat != null && !ChatObject.canSendMusic(chat)) {
+            notifyError(p, getString(R.string.MusicTabCantAddSongs));
+            return 0;
+        }
         final HashSet<String> present = new HashSet<>();
         for (MusicLibrary.Item item : p.items) {
             present.add(item.trackKey);
@@ -548,6 +612,9 @@ public class MusicCloud implements NotificationCenter.NotificationCenterDelegate
         }
         if (!fresh.isEmpty()) {
             postSongs(p, fresh, failed -> {
+                if (failed > 0) {
+                    notifyError(p, describeError("PARTLY:" + failed));
+                }
                 if (done != null) {
                     done.run(failed);
                 }
@@ -629,12 +696,32 @@ public class MusicCloud implements NotificationCenter.NotificationCenterDelegate
 
     // ------------------------------------------------------------------ Listening Together
 
-    public boolean isHosting(MusicLibrary.Playlist p) {
-        return p != null && p.isShared() && hostingChatId == p.chatId;
+    /** Listening together in this playlist right now. */
+    public boolean inSession(MusicLibrary.Playlist p) {
+        return p != null && p.isShared() && sessionChatId == p.chatId;
     }
 
+    /** The playlist this phone listens together in, if any. */
+    public MusicLibrary.Playlist sessionPlaylist() {
+        return sessionChatId == 0 ? null : library.playlistForChat(sessionChatId);
+    }
+
+    /** In the session and the last one to control it: this phone's player is the session's clock. */
+    public boolean isHosting(MusicLibrary.Playlist p) {
+        if (!inSession(p)) {
+            return false;
+        }
+        final Session s = activeSession(p);
+        return s == null || s.hostId == me();
+    }
+
+    /** In the session, following what someone else last played. */
     public boolean isFollowing(MusicLibrary.Playlist p) {
-        return p != null && p.isShared() && followingChatId == p.chatId;
+        if (!inSession(p)) {
+            return false;
+        }
+        final Session s = activeSession(p);
+        return s != null && s.hostId != me();
     }
 
     /** Whether the playlist's group has not been read yet: its session, if any, is not known. */
@@ -646,72 +733,134 @@ public class MusicCloud implements NotificationCenter.NotificationCenterDelegate
         return rt == null || rt.refreshing || rt.lastRefresh == 0;
     }
 
-    /** The newest session in the playlist that is still going, or null. */
+    private boolean isFresh(MusicLibrary.Playlist p, Control c, int nowSec) {
+        return c.fromId == me() ? sessionChatId == p.chatId : nowSec - c.lastActive() <= STALE_SECONDS;
+    }
+
+    /**
+     * The playlist's session, or null when nobody listens together. Anyone in it can play, pause, seek or skip: the
+     * newest control message (by the clock it carries) says what plays, so everyone follows whoever pressed last. The
+     * listeners are the members whose control messages are still on, and those who reacted to one with
+     * {@link #PRESENCE}.
+     */
     public Session activeSession(MusicLibrary.Playlist p) {
         if (p == null || !p.isShared()) {
             return null;
         }
         final Runtime rt = runtime(p.chatId);
         final int nowSec = cm().getCurrentTime();
-        Control best = null;
+        final boolean joined = sessionChatId == p.chatId;
+        final long me = me();
+        Control state = null;
+        final ArrayList<Long> present = new ArrayList<>();
         for (Control c : rt.lives.values()) {
-            if (c.ended || c.song == 0) {
+            if (!isFresh(p, c, nowSec)) {
                 continue;
             }
-            final boolean mine = c.fromId == me();
-            if (mine ? hostingChatId != p.chatId : nowSec - c.lastActive() > STALE_SECONDS) {
-                continue;
+            if (c.song != 0 && (state == null || c.t > state.t)) {
+                state = c;
             }
-            if (best == null || c.t > best.t) {
-                best = c;
+            if (!c.ended && !present.contains(c.fromId)) {
+                present.add(c.fromId);
             }
-        }
-        if (best == null) {
-            return null;
-        }
-        final Session s = new Session();
-        s.hostId = best.fromId;
-        s.messageId = best.messageId;
-        s.clock = new MusicSync.Clock("m" + best.song, best.positionMs / 1000.0, best.playing, best.t);
-        s.listeners.add(best.fromId);
-        if (best.message != null && best.message.reactions != null) {
-            for (TLRPC.MessagePeerReaction r : best.message.reactions.recent_reactions) {
-                if (r.reaction instanceof TLRPC.TL_reactionEmoji && PRESENCE.equals(((TLRPC.TL_reactionEmoji) r.reaction).emoticon)) {
-                    final long id = MessageObject.getPeerId(r.peer_id);
-                    if (id > 0 && !s.listeners.contains(id)) {
-                        s.listeners.add(id);
+            if (c.message != null && c.message.reactions != null) {
+                for (TLRPC.MessagePeerReaction r : c.message.reactions.recent_reactions) {
+                    if (r.reaction instanceof TLRPC.TL_reactionEmoji && PRESENCE.equals(((TLRPC.TL_reactionEmoji) r.reaction).emoticon)) {
+                        final long id = MessageObject.getPeerId(r.peer_id);
+                        if (id > 0 && !present.contains(id)) {
+                            present.add(id);
+                        }
                     }
                 }
             }
         }
-        if (followingChatId == p.chatId && !s.listeners.contains(me())) {
-            s.listeners.add(me());
+        // This phone knows best whether its user is in.
+        present.remove(Long.valueOf(me));
+        if (joined) {
+            present.add(me);
         }
+        if (state == null || present.isEmpty()) {
+            return null;
+        }
+        final Session s = new Session();
+        s.hostId = state.fromId;
+        s.messageId = state.messageId;
+        s.clock = new MusicSync.Clock("m" + state.song, state.positionMs / 1000.0, state.playing, state.t);
+        if (present.remove(Long.valueOf(state.fromId))) {
+            s.listeners.add(state.fromId);
+        }
+        s.listeners.addAll(present);
         return s;
     }
 
-    /** Starts hosting: the others see the session and can join it. */
-    public void startHosting(MusicLibrary.Playlist p, MusicSync.Clock clock) {
+    /** Whether anyone in the session still has a session message on (not only reactions). */
+    public boolean hasLiveAuthor(MusicLibrary.Playlist p) {
+        if (p == null || !p.isShared()) {
+            return false;
+        }
+        final int nowSec = cm().getCurrentTime();
+        for (Control c : runtime(p.chatId).lives.values()) {
+            if (!c.ended && c.song != 0 && isFresh(p, c, nowSec)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** Joins the playlist's session, or starts one when nobody listens: the others see this user among the listeners. */
+    public void join(MusicLibrary.Playlist p) {
         if (p == null || !p.isShared()) {
             return;
         }
-        if (followingChatId != 0) {
-            stopFollowing(library.playlistForChat(followingChatId));
+        if (sessionChatId != 0 && sessionChatId != p.chatId) {
+            leave(library.playlistForChat(sessionChatId));
         }
-        hostingChatId = p.chatId;
+        sessionChatId = p.chatId;
         p.together = true;
-        pendingClock = clock;
-        lastPublish = 0;
-        publishNow(p);
+        lastPublished = null;
+        keepPresence(p);
         scheduleHeartbeat();
+        notifySession(p);
     }
 
-    /** The host's play, pause, seek and skip, sent at most about once a second. */
+    /**
+     * Shows this user among the listeners: their own session message does that once they have controlled playback;
+     * until then a {@link #PRESENCE} reaction on the message they follow does.
+     */
+    public void keepPresence(MusicLibrary.Playlist p) {
+        if (!inSession(p)) {
+            return;
+        }
+        final Runtime rt = runtime(p.chatId);
+        final Control mine = rt.lives.get(me());
+        if (mine != null && !mine.ended) {
+            return;
+        }
+        final int nowSec = cm().getCurrentTime();
+        for (Control c : rt.lives.values()) {
+            if (rt.reacted.contains(c.messageId) && isFresh(p, c, nowSec)) {
+                return;
+            }
+        }
+        final Session s = activeSession(p);
+        if (s != null && s.hostId != me() && s.messageId != 0 && rt.reacted.add(s.messageId)) {
+            react(p.chatId, s.messageId, PRESENCE);
+        }
+    }
+
+    /** This user played, paused, sought or skipped in the session: everyone follows, a moment later. */
     public void publish(MusicLibrary.Playlist p, MusicSync.Clock clock) {
-        if (!isHosting(p) || clock == null) {
+        if (!inSession(p) || clock == null || clock.key == null || !clock.key.startsWith("m")) {
             return;
         }
         pendingClock = clock;
+        // Seen here at once, so this phone's own view of the session does not wait for the server.
+        final Runtime rt = runtime(p.chatId);
+        final Control local = liveControl(p, clock, false);
+        final Control previous = rt.lives.get(me());
+        local.message = previous == null ? null : previous.message;
+        rt.lives.put(me(), local);
+        notifySession(p);
         AndroidUtilities.cancelRunOnUIThread(publishRunnable);
         final long wait = Math.max(0, 1200 - (SystemClock.elapsedRealtime() - lastPublish));
         AndroidUtilities.runOnUIThread(publishRunnable, Math.max(250, wait));
@@ -720,22 +869,25 @@ public class MusicCloud implements NotificationCenter.NotificationCenterDelegate
     private final Runnable publishRunnable = this::publishPending;
 
     private void publishPending() {
-        final MusicLibrary.Playlist p = library.playlistForChat(hostingChatId);
-        if (p != null) {
-            publishNow(p);
+        final MusicLibrary.Playlist p = sessionPlaylist();
+        if (p != null && pendingClock != null) {
+            sendLive(p, pendingClock, false, 0);
         }
     }
 
     private final Runnable heartbeatRunnable = this::heartbeat;
 
-    /** Keeps a long pause or a long song from looking like a host who left. */
+    /** Keeps this user's session message from looking abandoned during a long song or a long pause. */
     private void heartbeat() {
-        final MusicLibrary.Playlist p = library.playlistForChat(hostingChatId);
-        if (p != null && pendingClock != null) {
-            pendingClock = MusicPlayer.getInstance(currentAccount).sessionClock(p, pendingClock);
-            publishNow(p);
-            scheduleHeartbeat();
+        final MusicLibrary.Playlist p = sessionPlaylist();
+        if (p == null) {
+            return;
         }
+        if (p.myLiveMsgId != 0 && lastPublished != null) {
+            // The same state, so it does not take over from a newer control; only the message's edit time moves.
+            sendLive(p, lastPublished, false, ++beats);
+        }
+        scheduleHeartbeat();
     }
 
     private void scheduleHeartbeat() {
@@ -743,92 +895,86 @@ public class MusicCloud implements NotificationCenter.NotificationCenterDelegate
         AndroidUtilities.runOnUIThread(heartbeatRunnable, HEARTBEAT_MS);
     }
 
-    private void publishNow(MusicLibrary.Playlist p) {
-        final MusicSync.Clock clock = pendingClock;
-        if (clock == null || clock.key == null || !clock.key.startsWith("m")) {
-            return;
-        }
+    private Control liveControl(MusicLibrary.Playlist p, MusicSync.Clock clock, boolean ended) {
+        final Control c = new Control();
+        c.kind = Control.LIVE;
+        c.chatId = p.chatId;
+        c.fromId = me();
+        c.messageId = p.myLiveMsgId;
+        c.date = cm().getCurrentTime();
+        c.t = clock.at;
+        c.song = (int) parseLong(clock.key.substring(1));
+        c.positionMs = (long) (clock.position * 1000);
+        c.playing = clock.playing;
+        c.ended = ended;
+        return c;
+    }
+
+    /** Sends or edits this user's session message with a state; {@code ended} when they leave. */
+    private void sendLive(MusicLibrary.Playlist p, MusicSync.Clock clock, boolean ended, int beat) {
         lastPublish = SystemClock.elapsedRealtime();
+        if (!ended) {
+            lastPublished = clock;
+        }
         final int song = (int) parseLong(clock.key.substring(1));
         final MusicLibrary.Item item = p.findItem(clock.key);
         final MusicLibrary.Track track = item == null ? null : library.getTrack(item.trackKey);
-        final String lead = "🎧 " + getString(R.string.MusicTabLiveLead);
+        final String lead = "🎧 " + getString(ended ? R.string.MusicTabLiveEnded : R.string.MusicTabLiveLead);
         final String artist = track == null ? null : track.artistName();
         final String songName = track == null ? "" : (artist == null ? track.title : track.title + " — " + artist);
-        final String text = lead + ": " + songName + " " + HASHTAG;
-        final String query = "v=1&a=live&c=" + p.chatId + "&t=" + clock.at + "&m=" + song + "&p=" + (long) (clock.position * 1000) + "&s=" + (clock.playing ? 1 : 0);
-        // Seen locally at once, so this phone's own view of the session does not wait for the server.
-        final Control local = parseQuery(query);
-        if (local != null) {
-            final Control previous = runtime(p.chatId).lives.get(me());
-            local.message = previous == null ? null : previous.message;
-            local.fromId = me();
-            local.messageId = p.myLiveMsgId;
-            local.date = cm().getCurrentTime();
-            runtime(p.chatId).lives.put(me(), local);
-            notifySession(p);
-        }
-        final boolean fresh = p.myLiveMsgId == 0;
-        upsertControl(p.chatId, p.myLiveMsgId, text, 0, lead.length(), query, null, !fresh, message -> {
-            if (message != null && message.id != p.myLiveMsgId) {
+        final String text = ended ? lead + " " + HASHTAG : lead + ": " + songName + " " + HASHTAG;
+        final String query = "v=1&a=live&c=" + p.chatId + "&t=" + clock.at + "&m=" + song + "&p=" + (long) (clock.position * 1000)
+            + "&s=" + (clock.playing ? 1 : 0) + (ended ? "&x=1" : "") + (beat > 0 ? "&h=" + beat : "");
+        final int messageId = p.myLiveMsgId;
+        // Starting a session tells the group; taking over or keeping it going stays quiet.
+        final Session s = activeSession(p);
+        final boolean silent = messageId != 0 || ended || s != null && s.listeners.size() > 1;
+        upsertControl(p.chatId, messageId, text, 0, lead.length(), query, null, silent, message -> {
+            if (!ended && message != null && message.id != p.myLiveMsgId && sessionChatId == p.chatId) {
                 p.myLiveMsgId = message.id;
                 library.saveSoon();
             }
         });
     }
 
-    /** Ends the session this phone hosts: the others go on on their own. */
-    public void stopHosting(MusicLibrary.Playlist p) {
-        if (p == null || hostingChatId != p.chatId) {
+    /** Leaves the session: the music goes on here on its own, and the others go on without this user. */
+    public void leave(MusicLibrary.Playlist p) {
+        if (p == null || sessionChatId != p.chatId) {
             return;
         }
-        hostingChatId = 0;
+        sessionChatId = 0;
+        p.together = false;
         AndroidUtilities.cancelRunOnUIThread(publishRunnable);
         AndroidUtilities.cancelRunOnUIThread(heartbeatRunnable);
-        p.together = false;
+        final Runtime rt = runtime(p.chatId);
+        for (Integer id : rt.reacted) {
+            react(p.chatId, id, null);
+        }
+        rt.reacted.clear();
         endLiveMessage(p);
-        runtime(p.chatId).lives.remove(me());
+        rt.lives.remove(me());
         notifySession(p);
     }
 
+    /**
+     * Marks this user's session message as left. It keeps the last state, so if this user was the last to control
+     * playback, the others go on from where it was.
+     */
     private void endLiveMessage(MusicLibrary.Playlist p) {
         if (p.myLiveMsgId == 0) {
             return;
         }
-        final String lead = "🎧 " + getString(R.string.MusicTabLiveEnded);
-        final String query = "v=1&a=live&c=" + p.chatId + "&t=" + now() + "&x=1";
+        final MusicSync.Clock last = lastPublished;
         final int id = p.myLiveMsgId;
+        if (last != null) {
+            sendLive(p, last, true, 0);
+        } else {
+            final String lead = "🎧 " + getString(R.string.MusicTabLiveEnded);
+            editControl(p.chatId, id, lead + " " + HASHTAG, 0, lead.length(), "v=1&a=live&c=" + p.chatId + "&t=0&x=1", null, null);
+        }
         p.myLiveMsgId = 0;
+        lastPublished = null;
         library.saveSoon();
-        editControl(p.chatId, id, lead + " " + HASHTAG, 0, lead.length(), query, null, null);
-    }
-
-    /** Joins someone's session: their message gets this user's {@link #PRESENCE} reaction. */
-    public void startFollowing(MusicLibrary.Playlist p, Session s) {
-        if (p == null || s == null) {
-            return;
-        }
-        if (hostingChatId != 0) {
-            stopHosting(library.playlistForChat(hostingChatId));
-        }
-        followingChatId = p.chatId;
-        p.together = true;
-        p.followMsgId = s.messageId;
-        react(p.chatId, s.messageId, PRESENCE);
-        notifySession(p);
-    }
-
-    public void stopFollowing(MusicLibrary.Playlist p) {
-        if (p == null || followingChatId != p.chatId) {
-            return;
-        }
-        followingChatId = 0;
-        p.together = false;
-        if (p.followMsgId != 0) {
-            react(p.chatId, p.followMsgId, null);
-            p.followMsgId = 0;
-        }
-        notifySession(p);
     }
 
     // ------------------------------------------------------------------ reactions
@@ -1072,6 +1218,7 @@ public class MusicCloud implements NotificationCenter.NotificationCenterDelegate
                         apply(p, c, false);
                     }
                 }
+                maybeAllowInvites(p);
                 notifySession(p);
             }
             next.run();
@@ -1263,18 +1410,20 @@ public class MusicCloud implements NotificationCenter.NotificationCenterDelegate
                 }
                 break;
             case Control.LIVE: {
-                if (c.fromId == me()) {
-                    if (hostingChatId != p.chatId && !c.ended && c.messageId != 0 && c.messageId == p.myLiveMsgId) {
+                if (c.fromId == me() && sessionChatId != p.chatId) {
+                    if (!c.ended && c.messageId != 0 && c.messageId == p.myLiveMsgId) {
                         // Left over from before a restart.
                         endLiveMessage(p);
                     }
-                    if (hostingChatId != p.chatId) {
-                        rt.lives.remove(me());
-                        break;
-                    }
+                    rt.lives.remove(me());
+                    break;
                 }
                 final Control old = rt.lives.get(c.fromId);
-                if (old == null || c.t >= old.t || c.messageId > old.messageId) {
+                if (old == null || c.t > old.t || c.messageId > old.messageId || c.t == old.t && c.messageId == old.messageId) {
+                    if (old != null && old.message != null && c.messageId == old.messageId && c.message != null && c.message.reactions == null) {
+                        // An edit can come without the reactions seen before.
+                        c.message.reactions = old.message.reactions;
+                    }
                     rt.lives.put(c.fromId, c);
                 }
                 if (live) {

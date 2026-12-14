@@ -14,6 +14,7 @@ import android.graphics.Canvas;
 import android.graphics.Paint;
 import android.graphics.RectF;
 import android.os.Bundle;
+import android.os.SystemClock;
 import android.text.TextUtils;
 import android.util.TypedValue;
 import android.view.Gravity;
@@ -129,6 +130,12 @@ public class MusicActivity extends BaseFragment implements MainTabsActivity.TabF
     private String query;
     private final ArrayList<Row> rows = new ArrayList<>();
     private int navigationBarHeight;
+
+    // A finger on the list: rows are made again only once it lifts. Making them again takes the touched row out of the
+    // list, which cancels the tap, so a tap on a playlist could be lost to a session update arriving at that moment.
+    private boolean touching;
+    private long touchedAt;
+    private boolean rowsPending;
 
     public MusicActivity(Bundle args) {
         super(args);
@@ -253,7 +260,27 @@ public class MusicActivity extends BaseFragment implements MainTabsActivity.TabF
         contentView = new FrameLayout(context);
         fragmentView = contentView;
 
-        listView = new RecyclerListView(context, resourceProvider);
+        listView = new RecyclerListView(context, resourceProvider) {
+            @Override
+            public boolean dispatchTouchEvent(MotionEvent ev) {
+                final int action = ev.getActionMasked();
+                if (action == MotionEvent.ACTION_DOWN) {
+                    touching = true;
+                    touchedAt = SystemClock.elapsedRealtime();
+                }
+                final boolean result = super.dispatchTouchEvent(ev);
+                if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+                    touching = false;
+                    if (rowsPending) {
+                        rowsPending = false;
+                        // After the tap's click, which runs right after the lift.
+                        AndroidUtilities.cancelRunOnUIThread(updateRowsRunnable);
+                        AndroidUtilities.runOnUIThread(updateRowsRunnable, 100);
+                    }
+                }
+                return result;
+            }
+        };
         listView.setSections();
         listView.setSectionsDrawBackground(true);
         listView.setLayoutManager(layoutManager = new LinearLayoutManager(context, LinearLayoutManager.VERTICAL, false));
@@ -286,6 +313,20 @@ public class MusicActivity extends BaseFragment implements MainTabsActivity.TabF
     }
 
     private final Runnable updateRowsRunnable = this::updateRows;
+
+    @Override
+    public void onPause() {
+        super.onPause();
+        // A touch that ends on another screen never lifts here.
+        touching = false;
+    }
+
+    @Override
+    public void onCloudError(MusicLibrary.Playlist p, String text) {
+        if (text != null && fragmentView != null && fragmentView.isShown()) {
+            BulletinFactory.of(this).createSimpleBulletin(R.raw.error, text).show();
+        }
+    }
 
     /** Someone started or stopped listening together in a shared playlist: the banner follows. */
     @Override
@@ -374,6 +415,12 @@ public class MusicActivity extends BaseFragment implements MainTabsActivity.TabF
         if (adapter == null) {
             return;
         }
+        // A press held for long is a scroll or a stuck touch, not a tap: rows go on being made then.
+        if (touching && SystemClock.elapsedRealtime() - touchedAt < 3000) {
+            rowsPending = true;
+            return;
+        }
+        rowsPending = false;
         rows.clear();
         if (isSearching()) {
             fillSearch();
@@ -398,6 +445,22 @@ public class MusicActivity extends BaseFragment implements MainTabsActivity.TabF
         final Row header = new Row(TYPE_HEADER);
         header.text = text;
         rows.add(header);
+    }
+
+    /** A section title that opens its whole list, like the pill of the same name. */
+    private void addHeader(CharSequence text, int tab) {
+        final Row header = new Row(TYPE_HEADER);
+        header.text = text;
+        header.data = tab;
+        rows.add(header);
+    }
+
+    private void selectTab(int tab) {
+        if (currentTab != tab) {
+            currentTab = tab;
+            updateRows();
+            layoutManager.scrollToPositionWithOffset(0, 0);
+        }
     }
 
     private void addShadow() {
@@ -438,13 +501,13 @@ public class MusicActivity extends BaseFragment implements MainTabsActivity.TabF
             addShadow();
         }
 
-        addHeader(getString(R.string.MusicTabPlaylists));
+        addHeader(getString(R.string.MusicTabPlaylists), playlists.isEmpty() ? -1 : TAB_PLAYLISTS);
         rows.add(new Row(TYPE_PLAYLIST_SHELF));
         addShadow();
 
         final List<MusicLibrary.Artist> artists = library.getArtists();
         if (!artists.isEmpty()) {
-            addHeader(getString(R.string.MusicTabArtists));
+            addHeader(getString(R.string.MusicTabArtists), TAB_ARTISTS);
             rows.add(new Row(TYPE_ARTIST_SHELF));
             addShadow();
         }
@@ -582,6 +645,8 @@ public class MusicActivity extends BaseFragment implements MainTabsActivity.TabF
             }
         } else if (row.type == TYPE_LIVE) {
             openPlaylist((MusicLibrary.Playlist) row.data, true);
+        } else if (row.type == TYPE_HEADER && row.data instanceof Integer && (Integer) row.data >= 0) {
+            selectTab((Integer) row.data);
         }
     }
 
@@ -598,7 +663,21 @@ public class MusicActivity extends BaseFragment implements MainTabsActivity.TabF
     }
 
     public void openPlaylist(MusicLibrary.Playlist playlist, boolean join) {
-        presentFragment(MusicPlaylistActivity.of(playlist.id, join));
+        if (playlist != null) {
+            openPlaylist(playlist.id, join);
+        }
+    }
+
+    private void openPlaylist(String playlistId, boolean join) {
+        if (library.getPlaylist(playlistId) == null) {
+            // Gone since the card was drawn: show the playlists as they are now.
+            updateRows();
+            return;
+        }
+        final MusicPlaylistActivity fragment = MusicPlaylistActivity.of(playlistId, join);
+        // This tab's account, even if another one was selected since.
+        fragment.setCurrentAccount(currentAccount);
+        presentFragment(fragment);
     }
 
     void showTrackOptions(View anchor, MusicLibrary.Track track) {
@@ -788,6 +867,10 @@ public class MusicActivity extends BaseFragment implements MainTabsActivity.TabF
         @Override
         public boolean isEnabled(RecyclerView.ViewHolder holder) {
             final int type = holder.getItemViewType();
+            if (type == TYPE_HEADER) {
+                final int position = holder.getAdapterPosition();
+                return position >= 0 && position < rows.size() && opensTab(rows.get(position));
+            }
             return type == TYPE_TRACK || type == TYPE_PLAYLIST || type == TYPE_ARTIST || type == TYPE_ACTION || type == TYPE_LIVE;
         }
 
@@ -799,9 +882,14 @@ public class MusicActivity extends BaseFragment implements MainTabsActivity.TabF
                     view = new ChipsView(context);
                     view.setTag(RecyclerListView.TAG_NOT_SECTION);
                     break;
-                case TYPE_HEADER:
-                    view = new HeaderCell(context, resourceProvider);
+                case TYPE_HEADER: {
+                    // With room on the right for "Show all", level with the title.
+                    final HeaderCell cell = new HeaderCell(context, Theme.key_windowBackgroundWhiteBlueHeader, 20, 7, 0, true, resourceProvider);
+                    cell.getTextView2().setTextColor(getThemedColor(Theme.key_windowBackgroundWhiteBlueHeader));
+                    ((FrameLayout.LayoutParams) cell.getTextView2().getLayoutParams()).topMargin = dp(16);
+                    view = cell;
                     break;
+                }
                 case TYPE_TRACK: {
                     final MusicTrackCell cell = new MusicTrackCell(context, resourceProvider);
                     cell.setShowMenu(true);
@@ -855,6 +943,7 @@ public class MusicActivity extends BaseFragment implements MainTabsActivity.TabF
                     break;
                 case TYPE_HEADER:
                     ((HeaderCell) holder.itemView).setText(row.text);
+                    ((HeaderCell) holder.itemView).setText2(opensTab(row) ? getString(R.string.MusicTabShowAll) : "");
                     break;
                 case TYPE_TRACK: {
                     final MusicTrackCell cell = (MusicTrackCell) holder.itemView;
@@ -898,6 +987,10 @@ public class MusicActivity extends BaseFragment implements MainTabsActivity.TabF
         }
     }
 
+    private static boolean opensTab(Row row) {
+        return row.type == TYPE_HEADER && row.data instanceof Integer && (Integer) row.data >= 0;
+    }
+
     CharSequence playlistSubtitle(MusicLibrary.Playlist p) {
         final List<MusicLibrary.Track> tracks = library.playlistTracks(p);
         final StringBuilder sb = new StringBuilder(LocaleController.formatPluralString("MusicTabSongsCount", tracks.size()));
@@ -933,13 +1026,7 @@ public class MusicActivity extends BaseFragment implements MainTabsActivity.TabF
                 chip.setTypeface(AndroidUtilities.bold());
                 chip.setGravity(Gravity.CENTER);
                 chip.setPadding(dp(14), 0, dp(14), 0);
-                chip.setOnClickListener(v -> {
-                    if (currentTab != tab) {
-                        currentTab = tab;
-                        updateRows();
-                        layoutManager.scrollToPositionWithOffset(0, 0);
-                    }
-                });
+                chip.setOnClickListener(v -> selectTab(tab));
                 chips[i] = chip;
                 layout.addView(chip, LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, 34, 0, 0, 8, 0));
             }
@@ -1076,20 +1163,16 @@ public class MusicActivity extends BaseFragment implements MainTabsActivity.TabF
                 @Override
                 public void onBindViewHolder(RecyclerView.ViewHolder holder, int position) {
                     final CardView card = (CardView) holder.itemView;
-                    // A click on the card itself: a list inside a list does not pass item clicks on reliably.
-                    card.setOnClickListener(v -> {
-                        final int at = holder.getAdapterPosition();
-                        if (at == 0) {
-                            MusicNewPlaylist.show(MusicActivity.this, null);
-                        } else if (at > 0 && at - 1 < items.size()) {
-                            openPlaylist(items.get(at - 1), false);
-                        }
-                    });
+                    // A click on the card itself: a list inside a list does not pass item clicks on reliably. The card
+                    // keeps its playlist's id, not its place, which is unknown while the shelf is being refreshed.
                     if (position == 0) {
                         card.setNew(getString(R.string.MusicTabNewPlaylist));
+                        card.setOnClickListener(v -> MusicNewPlaylist.show(MusicActivity.this, null));
                     } else {
                         final MusicLibrary.Playlist p = items.get(position - 1);
                         card.set(MusicArt.playlistCover(p, dp(18)), p.title, LocaleController.formatPluralString("MusicTabSongsCount", p.items.size()), p.isShared() ? library.liveListeners(p).size() : -1);
+                        final String playlistId = p.id;
+                        card.setOnClickListener(v -> openPlaylist(playlistId, false));
                     }
                 }
 
@@ -1132,12 +1215,8 @@ public class MusicActivity extends BaseFragment implements MainTabsActivity.TabF
                 public void onBindViewHolder(RecyclerView.ViewHolder holder, int position) {
                     final MusicLibrary.Artist a = items.get(position);
                     ((CardView) holder.itemView).set(MusicArt.artistCover(a.name), a.name, null, -1);
-                    holder.itemView.setOnClickListener(v -> {
-                        final int at = holder.getAdapterPosition();
-                        if (at >= 0 && at < items.size()) {
-                            presentFragment(MusicCollectionActivity.forArtist(items.get(at).name));
-                        }
-                    });
+                    final String name = a.name;
+                    holder.itemView.setOnClickListener(v -> presentFragment(MusicCollectionActivity.forArtist(name)));
                 }
 
                 @Override
