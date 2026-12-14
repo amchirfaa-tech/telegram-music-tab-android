@@ -71,7 +71,7 @@ Tested with real accounts on an Android 14 emulator and an Android phone:
 - songs from Saved Messages and a public music channel;
 - a playlist shared with a second account, and found again from its group alone;
 - reordering and reactions;
-- a session started on the emulator and joined from the phone. The phone skipped a song and the emulator followed.
+- a session started on the emulator and joined from the phone. The phone skipped a song and the emulator followed, and the other way round.
 - The second account, a plain member, added a third person to the group from the phone.
 
 ## What the patch changes
