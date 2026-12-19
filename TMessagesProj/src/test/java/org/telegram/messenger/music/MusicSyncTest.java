@@ -2,6 +2,7 @@ package org.telegram.messenger.music;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertTrue;
 
 import org.junit.Test;
 
@@ -52,6 +53,24 @@ public class MusicSyncTest {
         assertEquals(3, pos.position, EPS);
         assertNull(MusicSync.positionAt(null, 0, ORDER));
         assertNull(MusicSync.positionAt(new MusicSync.Clock("a", 0, true, 0), 0, Collections.emptyList()));
+    }
+
+    @Test
+    public void oddClocksStillLandOnASong() {
+        // Songs of unknown length, a negative position, a clock from the future or far away: always a place in range.
+        final List<MusicSync.Entry> unknown = Arrays.asList(new MusicSync.Entry("a", 0), new MusicSync.Entry("b", -10));
+        final MusicSync.Position silent = MusicSync.positionAt(new MusicSync.Clock("b", 30, true, 0), 1_000_000, unknown);
+        assertEquals("b", silent.key);
+        assertEquals(0, silent.position, EPS);
+
+        final MusicSync.Position future = MusicSync.positionAt(new MusicSync.Clock("a", -50, true, 5_000_000), 0, ORDER);
+        assertEquals("a", future.key);
+        assertEquals(0, future.position, EPS);
+
+        final MusicSync.Position far = MusicSync.positionAt(new MusicSync.Clock("c", 1e12, true, 0), Long.MAX_VALUE, ORDER);
+        assertTrue(far.index >= 0 && far.index < ORDER.size());
+        assertEquals(ORDER.get(far.index).key, far.key);
+        assertTrue(far.position >= 0 && far.position <= ORDER.get(far.index).duration);
     }
 
     @Test

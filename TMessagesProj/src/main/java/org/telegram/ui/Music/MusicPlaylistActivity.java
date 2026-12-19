@@ -75,9 +75,10 @@ import java.util.HashSet;
 import java.util.List;
 
 /**
- * A playlist as a 50/50 split: the player on top (the stage, the only loud surface, coloured by the song's cover, with
- * members floating around it) and the tracklist below (tap to play, drag to reorder). Playback is the app's own
- * MediaController, so the music goes on in chats, in the background and in the notification.
+ * A playlist: the player on top (the stage, the only loud surface, coloured by the song's cover, with members floating
+ * around it) and the tracklist below (tap to play, drag to reorder). The tracklist starts at half height and rises over
+ * the player as the songs are scrolled or its handle is dragged, so a long playlist gets the screen when it needs it.
+ * Playback is the app's own MediaController, so the music goes on in chats, in the background and in the notification.
  */
 public class MusicPlaylistActivity extends BaseFragment implements MusicLibrary.Listener, MusicPlayer.Listener, MusicCloud.Listener {
 
@@ -113,6 +114,17 @@ public class MusicPlaylistActivity extends BaseFragment implements MusicLibrary.
     private final ArrayList<MusicLibrary.Item> items = new ArrayList<>();
     private int bottomInset;
 
+    /** How far the tracklist has risen over the stage: 0 at rest under the controls, 1 just under the pills. */
+    private float sheetProgress;
+    /** Pixels between those two places; 0 when the tracklist stays put (a short screen, or a screen reader on). */
+    private int sheetRange;
+    private ValueAnimator sheetAnimator;
+    private float lastNestedDy;
+    private View sheetHandle;
+    private FrameLayout miniPlay;
+    private ImageView miniPlayIcon;
+    private PlayPauseDrawable miniPlayDrawable;
+
     public MusicPlaylistActivity(Bundle args) {
         super(args);
     }
@@ -140,6 +152,7 @@ public class MusicPlaylistActivity extends BaseFragment implements MusicLibrary.
         library.removeListener(this);
         player.removeListener(this);
         cloud.removeListener(this);
+        cancelSheetAnimation();
         super.onFragmentDestroy();
     }
 
@@ -198,15 +211,69 @@ public class MusicPlaylistActivity extends BaseFragment implements MusicLibrary.
                 final int h = MeasureSpec.getSize(heightMeasureSpec);
                 final int stageH = Math.max(h / 2, Math.min(dp(420), h - dp(240)));
                 stage.measure(MeasureSpec.makeMeasureSpec(w, MeasureSpec.EXACTLY), MeasureSpec.makeMeasureSpec(stageH, MeasureSpec.EXACTLY));
-                panel.measure(MeasureSpec.makeMeasureSpec(w, MeasureSpec.EXACTLY), MeasureSpec.makeMeasureSpec(h - stageH + dp(22), MeasureSpec.EXACTLY));
+                final int restTop = stageH - dp(22);
+                // It rises only as far as its songs need, so a short playlist stays put; and a screen reader moves
+                // through rows one by one, so for it the tracklist stays where it starts.
+                final int needed = dp(64) + items.size() * dp(64) + bottomInset + dp(12);
+                int raisedTop = Math.max(stage.raisedPanelTop(), h - needed);
+                if (AndroidUtilities.isAccessibilityTouchExplorationEnabled()) {
+                    raisedTop = restTop;
+                }
+                raisedTop = Math.min(restTop, raisedTop);
+                sheetRange = restTop - raisedTop;
+                // As tall as when risen: at rest its lower part waits below the screen.
+                panel.measure(MeasureSpec.makeMeasureSpec(w, MeasureSpec.EXACTLY), MeasureSpec.makeMeasureSpec(h - raisedTop, MeasureSpec.EXACTLY));
                 setMeasuredDimension(w, h);
             }
 
             @Override
             protected void onLayout(boolean changed, int l, int t, int r, int b) {
                 stage.layout(0, 0, stage.getMeasuredWidth(), stage.getMeasuredHeight());
-                final int top = stage.getMeasuredHeight() - dp(22);
+                final int top = (b - t) - panel.getMeasuredHeight();
                 panel.layout(0, top, panel.getMeasuredWidth(), top + panel.getMeasuredHeight());
+                applySheet();
+            }
+
+            // The songs scroll inside the tracklist: scrolling them up raises it over the stage first, and back at
+            // the first song, scrolling down lowers it again, like Telegram's own player sheet.
+            @Override
+            public boolean onStartNestedScroll(View child, View target, int axes) {
+                return target == listView && (axes & View.SCROLL_AXIS_VERTICAL) != 0 && sheetRange > 0;
+            }
+
+            @Override
+            public void onNestedScrollAccepted(View child, View target, int axes) {
+                super.onNestedScrollAccepted(child, target, axes);
+                cancelSheetAnimation();
+                lastNestedDy = 0;
+            }
+
+            @Override
+            public void onNestedPreScroll(View target, int dx, int dy, int[] consumed) {
+                if (sheetRange <= 0 || dy == 0) {
+                    return;
+                }
+                lastNestedDy = dy;
+                if (dy > 0 && sheetProgress < 1f || dy < 0 && sheetProgress > 0f && !target.canScrollVertically(-1)) {
+                    final float before = sheetProgress;
+                    setSheetProgress(sheetProgress + dy / (float) sheetRange);
+                    consumed[1] = Math.round((sheetProgress - before) * sheetRange);
+                }
+            }
+
+            @Override
+            public boolean onNestedPreFling(View target, float velocityX, float velocityY) {
+                if (sheetRange > 0 && sheetProgress > 0f && sheetProgress < 1f) {
+                    animateSheet(velocityY > 0 ? 1f : 0f);
+                    return true;
+                }
+                return false;
+            }
+
+            @Override
+            public void onStopNestedScroll(View target) {
+                super.onStopNestedScroll(target);
+                settleSheet(lastNestedDy);
             }
         };
         root.setBackgroundColor(0xFF000000);
@@ -216,9 +283,15 @@ public class MusicPlaylistActivity extends BaseFragment implements MusicLibrary.
         root.addView(stage);
 
         panel = new FrameLayout(context);
-        panel.setBackground(Theme.createRoundRectDrawable(dp(24), dp(24), 0, 0, getThemedColor(Theme.key_windowBackgroundWhite)));
+        panel.setBackground(Theme.createRoundRectDrawable(dp(26), dp(26), 0, 0, getThemedColor(Theme.key_windowBackgroundWhite)));
         panel.setElevation(dp(8));
         root.addView(panel);
+
+        // The header row is the tracklist's handle: drag it, or tap it, to raise or lower the list.
+        sheetHandle = new View(context);
+        sheetHandle.setOnTouchListener(new SheetDrag());
+        sheetHandle.setOnClickListener(v -> animateSheet(sheetProgress > 0.5f ? 0f : 1f));
+        panel.addView(sheetHandle, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, 64, Gravity.TOP));
 
         grabber = new View(context);
         grabber.setBackground(Theme.createRoundRectDrawable(dp(2), Theme.multAlpha(getThemedColor(Theme.key_windowBackgroundWhiteGrayText), 0.35f)));
@@ -230,8 +303,24 @@ public class MusicPlaylistActivity extends BaseFragment implements MusicLibrary.
         panelTitle.setTextColor(getThemedColor(Theme.key_windowBackgroundWhiteBlackText));
         panelTitle.setSingleLine(true);
         panelTitle.setEllipsize(TextUtils.TruncateAt.END);
-        panel.addView(panelTitle, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, 48, Gravity.TOP | Gravity.LEFT, 18, 14, 140, 0));
+        panel.addView(panelTitle, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, 48, Gravity.TOP | Gravity.LEFT, 18, 14, 184, 0));
         panelTitle.setGravity(Gravity.CENTER_VERTICAL);
+
+        final LinearLayout headerActions = new LinearLayout(context);
+        headerActions.setOrientation(LinearLayout.HORIZONTAL);
+        headerActions.setGravity(Gravity.CENTER_VERTICAL);
+
+        // Play and pause stay at hand once the list covers the stage's controls.
+        miniPlay = new FrameLayout(context);
+        miniPlayIcon = new ImageView(context);
+        miniPlayIcon.setScaleType(ImageView.ScaleType.CENTER);
+        miniPlayDrawable = new PlayPauseDrawable(16);
+        miniPlayDrawable.setParent(miniPlayIcon);
+        miniPlayIcon.setImageDrawable(miniPlayDrawable);
+        miniPlay.addView(miniPlayIcon, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.MATCH_PARENT));
+        miniPlay.setOnClickListener(v -> player.togglePlayPause());
+        miniPlay.setVisibility(View.GONE);
+        headerActions.addView(miniPlay, LayoutHelper.createLinear(34, 34, 0, 0, 8, 0));
 
         addSongs = new TextView(context);
         addSongs.setText(getString(R.string.MusicTabAddSongs));
@@ -247,7 +336,9 @@ public class MusicPlaylistActivity extends BaseFragment implements MusicLibrary.
         addSongs.setCompoundDrawablePadding(dp(4));
         addSongs.setBackground(Theme.createSimpleSelectorRoundRectDrawable(dp(16), Theme.multAlpha(getThemedColor(Theme.key_featuredStickers_addButton), 0.1f), Theme.multAlpha(getThemedColor(Theme.key_featuredStickers_addButton), 0.25f)));
         addSongs.setOnClickListener(v -> MusicAddSheet.show(this, playlist));
-        panel.addView(addSongs, LayoutHelper.createFrame(LayoutHelper.WRAP_CONTENT, 34, Gravity.TOP | Gravity.RIGHT, 0, 21, 14, 0));
+        headerActions.addView(addSongs, LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, 34));
+        panel.addView(headerActions, LayoutHelper.createFrame(LayoutHelper.WRAP_CONTENT, 34, Gravity.TOP | Gravity.RIGHT, 0, 21, 14, 0));
+        applyMiniPlayColors();
 
         listView = new RecyclerListView(context, resourceProvider);
         listView.setLayoutManager(new LinearLayoutManager(context));
@@ -273,6 +364,161 @@ public class MusicPlaylistActivity extends BaseFragment implements MusicLibrary.
             AndroidUtilities.runOnUIThread(this::join, 350);
         }
         return fragmentView;
+    }
+
+    // ------------------------------------------------------------------ the rising tracklist
+
+    private void setSheetProgress(float value) {
+        sheetProgress = Math.max(0f, Math.min(1f, value));
+        applySheet();
+    }
+
+    private void applySheet() {
+        if (panel == null) {
+            return;
+        }
+        if (sheetRange <= 0) {
+            sheetProgress = 0f;
+        }
+        panel.setTranslationY((1f - sheetProgress) * sheetRange);
+        if (grabber != null) {
+            // The grabber shows only when the list can actually be pulled up.
+            grabber.setVisibility(sheetRange > 0 ? View.VISIBLE : View.INVISIBLE);
+        }
+        if (sheetHandle != null) {
+            sheetHandle.setContentDescription(getString(sheetProgress > 0.5f ? R.string.MusicTabShowPlayer : R.string.MusicTabShowSongs));
+            sheetHandle.setImportantForAccessibility(sheetRange > 0 ? View.IMPORTANT_FOR_ACCESSIBILITY_YES : View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        }
+        if (miniPlay != null) {
+            final boolean show = stage != null && stage.active && sheetProgress > 0f;
+            miniPlay.setVisibility(show ? View.VISIBLE : View.GONE);
+            if (show) {
+                // It grows in over the last part of the rise, when the stage's controls go under the list.
+                final float t = Math.max(0f, Math.min(1f, (sheetProgress - 0.35f) / 0.65f));
+                miniPlay.setAlpha(t);
+                miniPlay.setScaleX(0.6f + 0.4f * t);
+                miniPlay.setScaleY(0.6f + 0.4f * t);
+                miniPlay.setClickable(t > 0.5f);
+            }
+        }
+    }
+
+    private void cancelSheetAnimation() {
+        if (sheetAnimator != null) {
+            sheetAnimator.cancel();
+            sheetAnimator = null;
+        }
+    }
+
+    private void animateSheet(float to) {
+        cancelSheetAnimation();
+        if (sheetRange <= 0 || Math.abs(sheetProgress - to) < 0.001f) {
+            setSheetProgress(to);
+            return;
+        }
+        final ValueAnimator animator = ValueAnimator.ofFloat(sheetProgress, to);
+        animator.addUpdateListener(a -> setSheetProgress((float) a.getAnimatedValue()));
+        animator.setDuration((long) (160 + 180 * Math.abs(sheetProgress - to)));
+        animator.setInterpolator(org.telegram.ui.Components.CubicBezierInterpolator.EASE_OUT_QUINT);
+        sheetAnimator = animator;
+        animator.start();
+    }
+
+    /** Where a drag let go: it goes on the way it was moving, unless it barely moved. */
+    private void settleSheet(float lastDy) {
+        if (sheetRange <= 0 || sheetAnimator != null && sheetAnimator.isRunning() || sheetProgress <= 0f || sheetProgress >= 1f) {
+            return;
+        }
+        if (lastDy > 0) {
+            animateSheet(sheetProgress > 0.15f ? 1f : 0f);
+        } else if (lastDy < 0) {
+            animateSheet(sheetProgress < 0.85f ? 0f : 1f);
+        } else {
+            animateSheet(sheetProgress > 0.5f ? 1f : 0f);
+        }
+    }
+
+    /** Drags on the tracklist's header move it with the finger; a fling decides where it goes. */
+    private class SheetDrag implements View.OnTouchListener {
+        private float downY;
+        private float lastY;
+        private float startProgress;
+        private boolean moved;
+        private android.view.VelocityTracker velocity;
+
+        @SuppressLint("ClickableViewAccessibility")
+        @Override
+        public boolean onTouch(View v, MotionEvent event) {
+            if (sheetRange <= 0) {
+                return false;
+            }
+            // Screen coordinates: the header moves under the finger.
+            final float y = event.getRawY();
+            switch (event.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN:
+                    cancelSheetAnimation();
+                    downY = lastY = y;
+                    startProgress = sheetProgress;
+                    moved = false;
+                    if (velocity != null) {
+                        velocity.recycle();
+                    }
+                    velocity = android.view.VelocityTracker.obtain();
+                    addMovement(event);
+                    return true;
+                case MotionEvent.ACTION_MOVE:
+                    addMovement(event);
+                    if (!moved && Math.abs(y - downY) > android.view.ViewConfiguration.get(v.getContext()).getScaledTouchSlop()) {
+                        moved = true;
+                        v.getParent().requestDisallowInterceptTouchEvent(true);
+                    }
+                    if (moved) {
+                        setSheetProgress(startProgress - (y - downY) / sheetRange);
+                    }
+                    lastY = y;
+                    return true;
+                case MotionEvent.ACTION_UP:
+                case MotionEvent.ACTION_CANCEL:
+                    addMovement(event);
+                    float vy = 0;
+                    if (velocity != null) {
+                        velocity.computeCurrentVelocity(1000);
+                        vy = velocity.getYVelocity();
+                        velocity.recycle();
+                        velocity = null;
+                    }
+                    if (!moved) {
+                        if (event.getActionMasked() == MotionEvent.ACTION_UP) {
+                            v.performClick();
+                        }
+                    } else if (Math.abs(vy) > android.view.ViewConfiguration.get(v.getContext()).getScaledMinimumFlingVelocity() * 4) {
+                        animateSheet(vy < 0 ? 1f : 0f);
+                    } else {
+                        settleSheet(downY - y);
+                    }
+                    return true;
+            }
+            return false;
+        }
+
+        private void addMovement(MotionEvent event) {
+            if (velocity == null) {
+                return;
+            }
+            final MotionEvent screen = MotionEvent.obtain(event);
+            screen.setLocation(event.getRawX(), event.getRawY());
+            velocity.addMovement(screen);
+            screen.recycle();
+        }
+    }
+
+    private void applyMiniPlayColors() {
+        if (miniPlay == null) {
+            return;
+        }
+        final int accent = getThemedColor(Theme.key_featuredStickers_addButton);
+        miniPlay.setBackground(Theme.createSimpleSelectorCircleDrawable(dp(34), Theme.multAlpha(accent, 0.1f), Theme.multAlpha(accent, 0.25f)));
+        miniPlayIcon.setColorFilter(getThemedColor(Theme.key_windowBackgroundWhiteBlueText4));
     }
 
     @Override
@@ -311,7 +557,8 @@ public class MusicPlaylistActivity extends BaseFragment implements MusicLibrary.
         if (panel == null) {
             return;
         }
-        panel.setBackground(Theme.createRoundRectDrawable(dp(24), dp(24), 0, 0, getThemedColor(Theme.key_windowBackgroundWhite)));
+        panel.setBackground(Theme.createRoundRectDrawable(dp(26), dp(26), 0, 0, getThemedColor(Theme.key_windowBackgroundWhite)));
+        applyMiniPlayColors();
         grabber.setBackground(Theme.createRoundRectDrawable(dp(2), Theme.multAlpha(getThemedColor(Theme.key_windowBackgroundWhiteGrayText), 0.35f)));
         panelTitle.setTextColor(getThemedColor(Theme.key_windowBackgroundWhiteBlackText));
         final int accentText = getThemedColor(Theme.key_windowBackgroundWhiteBlueText4);
@@ -332,10 +579,15 @@ public class MusicPlaylistActivity extends BaseFragment implements MusicLibrary.
         if (playlist == null) {
             return;
         }
+        final int countBefore = items.size();
         items.clear();
         items.addAll(playlist.sortedItems());
         if (adapter != null) {
             adapter.notifyDataSetChanged();
+        }
+        if (fragmentView != null && countBefore != items.size()) {
+            // How far the tracklist can rise depends on how many songs it holds.
+            fragmentView.requestLayout();
         }
         final List<MusicLibrary.Track> tracks = library.playlistTracks(playlist);
         if (panelTitle != null) {
@@ -348,6 +600,8 @@ public class MusicPlaylistActivity extends BaseFragment implements MusicLibrary.
         if (stage != null) {
             stage.update(animated);
         }
+        // The small play button shows only while this playlist plays.
+        applySheet();
     }
 
     private CharSequence membersLine() {
@@ -374,6 +628,7 @@ public class MusicPlaylistActivity extends BaseFragment implements MusicLibrary.
         if (stage != null) {
             stage.update(true);
         }
+        applySheet();
         actionBar.setSubtitle(membersLine());
         if (listView != null) {
             final MusicLibrary.Track current = player.currentTrack();
@@ -852,7 +1107,8 @@ public class MusicPlaylistActivity extends BaseFragment implements MusicLibrary.
             }
             final boolean shared = playlist.isShared();
             final long by = shared && !library.isMe(item.addedBy) ? item.addedBy : 0;
-            cell.set(track, library.getMessageObject(track), MusicFormat.artistAddedBy(track, item.addedBy, shared), by, position < items.size() - 1);
+            // No dividers: rows sit on the sheet like tiles, and the playing one gets a rounded tint.
+            cell.set(track, library.getMessageObject(track), MusicFormat.artistAddedBy(track, item.addedBy, shared), by, false);
             cell.setCurrent(isActive() && track == player.currentTrack(), player.isPlaying());
             cell.setHighlighted(library.recentlyAdded.contains(item.id));
             cell.menuButton.setOnClickListener(v -> showItemOptions(v, item));
@@ -1079,10 +1335,11 @@ public class MusicPlaylistActivity extends BaseFragment implements MusicLibrary.
             controls = new LinearLayout(context);
             controls.setOrientation(LinearLayout.HORIZONTAL);
             controls.setGravity(Gravity.CENTER);
-            controls.addView(control(context, new MusicIcons.SeekDrawable(false, dp(28)), R.string.MusicTabSeekBack, v -> player.seekBy(-10)), LayoutHelper.createLinear(48, 48, 1f, Gravity.CENTER));
-            controls.addView(control(context, new MusicIcons.SkipDrawable(false, dp(26)), R.string.MusicTabPrevious, v -> player.previous()), LayoutHelper.createLinear(48, 48, 1f, Gravity.CENTER));
+            // Even columns; the play button is a circle in the middle one, not a pill stretched to fill it.
+            controls.addView(control(context, new MusicIcons.SeekDrawable(false, dp(28)), R.string.MusicTabSeekBack, v -> player.seekBy(-10)), LayoutHelper.createLinear(0, 48, 1f, Gravity.CENTER));
+            controls.addView(control(context, new MusicIcons.SkipDrawable(false, dp(26)), R.string.MusicTabPrevious, v -> player.previous()), LayoutHelper.createLinear(0, 48, 1f, Gravity.CENTER));
             playButton = new FrameLayout(context);
-            playButton.setBackground(Theme.createSimpleSelectorRoundRectDrawable(dp(29), 0xFFFFFFFF, 0xFFDDDDDD));
+            playButton.setBackground(Theme.createSimpleSelectorCircleDrawable(dp(58), 0xFFFFFFFF, 0xFFDDDDDD));
             final ImageView playIcon = new ImageView(context);
             playIcon.setScaleType(ImageView.ScaleType.CENTER);
             playDrawable = new PlayPauseDrawable(28);
@@ -1091,9 +1348,11 @@ public class MusicPlaylistActivity extends BaseFragment implements MusicLibrary.
             playIcon.setColorFilter(0xFF111111);
             playButton.addView(playIcon, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.MATCH_PARENT));
             playButton.setOnClickListener(v -> player.togglePlayPause());
-            controls.addView(playButton, LayoutHelper.createLinear(58, 58, 1.2f, Gravity.CENTER));
-            controls.addView(control(context, new MusicIcons.SkipDrawable(true, dp(26)), R.string.MusicTabNext, v -> player.next()), LayoutHelper.createLinear(48, 48, 1f, Gravity.CENTER));
-            controls.addView(control(context, new MusicIcons.SeekDrawable(true, dp(28)), R.string.MusicTabSeekForward, v -> player.seekBy(10)), LayoutHelper.createLinear(48, 48, 1f, Gravity.CENTER));
+            final FrameLayout playCell = new FrameLayout(context);
+            playCell.addView(playButton, LayoutHelper.createFrame(58, 58, Gravity.CENTER));
+            controls.addView(playCell, LayoutHelper.createLinear(0, 58, 1.2f, Gravity.CENTER));
+            controls.addView(control(context, new MusicIcons.SkipDrawable(true, dp(26)), R.string.MusicTabNext, v -> player.next()), LayoutHelper.createLinear(0, 48, 1f, Gravity.CENTER));
+            controls.addView(control(context, new MusicIcons.SeekDrawable(true, dp(28)), R.string.MusicTabSeekForward, v -> player.seekBy(10)), LayoutHelper.createLinear(0, 48, 1f, Gravity.CENTER));
             addView(controls);
 
             idleLayout = new LinearLayout(context);
@@ -1226,6 +1485,11 @@ public class MusicPlaylistActivity extends BaseFragment implements MusicLibrary.
             return actionBar.getMeasuredHeight() + dp(4) + dp(34) + dp(12);
         }
 
+        /** Where the risen tracklist stops: just under the pills, so the header and pills stay in reach. */
+        int raisedPanelTop() {
+            return actionBar.getMeasuredHeight() + dp(4) + dp(34) + dp(10);
+        }
+
         private int lowerTop(int h) {
             if (active) {
                 return bottomLimit(h) - dp(60) - dp(36) - dp(48) - dp(14);
@@ -1339,6 +1603,10 @@ public class MusicPlaylistActivity extends BaseFragment implements MusicLibrary.
                     }
                 }
                 playDrawable.setPause(player.isPlaying(), animated && wasActive);
+                if (miniPlayDrawable != null) {
+                    miniPlayDrawable.setPause(player.isPlaying(), animated && wasActive);
+                    miniPlay.setContentDescription(getString(player.isPlaying() ? R.string.AccActionPause : R.string.AccActionPlay));
+                }
                 playButton.setContentDescription(getString(player.isPlaying() ? R.string.AccActionPause : R.string.AccActionPlay));
                 updateProgress();
             } else {
@@ -1460,6 +1728,13 @@ public class MusicPlaylistActivity extends BaseFragment implements MusicLibrary.
 
     @Override
     public boolean onBackPressed(boolean invoked) {
+        // Back first lowers a risen tracklist, then leaves.
+        if (sheetRange > 0 && sheetProgress > 0.01f) {
+            if (invoked) {
+                animateSheet(0f);
+            }
+            return false;
+        }
         return super.onBackPressed(invoked);
     }
 

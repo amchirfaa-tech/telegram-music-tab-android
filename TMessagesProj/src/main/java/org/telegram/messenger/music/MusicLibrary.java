@@ -128,6 +128,10 @@ public class MusicLibrary {
         if (lower.contains("t.me/") || lower.contains("telegram.me/") || s.contains("@") && (lower.contains("join") || lower.contains("subscribe") || lower.contains("follow") || lower.contains("channel"))) {
             return null;
         }
+        // Android's music library writes "<unknown>" for a file without an artist; some apps send it on as the artist.
+        if ("<unknown>".equals(lower) || "unknown".equals(lower) || "unknown artist".equals(lower)) {
+            return null;
+        }
         s = s.replaceAll("\\s*@[A-Za-z0-9_]{4,}", "").trim();
         return s.isEmpty() ? null : s;
     }
@@ -632,13 +636,16 @@ public class MusicLibrary {
             track.messageObject.audioCover = cached;
             return;
         }
-        if (track.messageObject.audioCover != null || !coversRequested.add(track.key)) {
+        // The song picker shows small covers; a song added from it gets a stage-sized one, read once.
+        final Bitmap shown = track.messageObject.audioCover;
+        if (shown != null && shown.getWidth() >= 300 || !coversRequested.add(track.key)) {
             return;
         }
         final String key = track.key;
         final String path = track.path;
         Utilities.globalQueue.postRunnable(() -> {
-            final Bitmap bitmap = readEmbeddedCover(path, 512);
+            // Enough for the stage's cover (about 600 px at most) and small enough to keep one per song.
+            final Bitmap bitmap = readEmbeddedCover(path, 320);
             if (bitmap == null) {
                 return;
             }
@@ -671,6 +678,8 @@ public class MusicLibrary {
             }
             final BitmapFactory.Options options = new BitmapFactory.Options();
             options.inSampleSize = sample;
+            // Covers are opaque: half the memory of full colour, which matters with a few hundred songs on a phone.
+            options.inPreferredConfig = Bitmap.Config.RGB_565;
             return BitmapFactory.decodeByteArray(art, 0, art.length, options);
         } catch (Throwable e) {
             FileLog.e(e, false);

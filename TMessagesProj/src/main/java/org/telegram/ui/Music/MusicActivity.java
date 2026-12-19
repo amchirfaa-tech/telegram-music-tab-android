@@ -280,8 +280,15 @@ public class MusicActivity extends BaseFragment implements MainTabsActivity.TabF
                 }
                 return result;
             }
+
+            @Override
+            protected boolean allowSelectChildAtPosition(View child) {
+                // A shelf is a row of its own taps; pressing between its cards highlights nothing.
+                return !(child instanceof PlaylistShelf || child instanceof ArtistShelf);
+            }
         };
-        listView.setSections();
+        // Rounder than Telegram's 16 dp settings cards: these hold covers, which are rounded too.
+        listView.setSections(dp(12), dp(20), false);
         listView.setSectionsDrawBackground(true);
         listView.setLayoutManager(layoutManager = new LinearLayoutManager(context, LinearLayoutManager.VERTICAL, false));
         listView.setVerticalScrollBarEnabled(false);
@@ -1189,6 +1196,13 @@ public class MusicActivity extends BaseFragment implements MainTabsActivity.TabF
             items.addAll(library.getPlaylists());
             getAdapter().notifyDataSetChanged();
         }
+
+        @Override
+        public void setEnabled(boolean enabled) {
+            // The list around it turns off rows it doesn't treat as tappable, and a turned-off list
+            // never takes a swipe over from the card under the finger: a shelf stays on, so it scrolls.
+            super.setEnabled(true);
+        }
     }
 
     /** Artists as round avatars. */
@@ -1231,6 +1245,12 @@ public class MusicActivity extends BaseFragment implements MainTabsActivity.TabF
             items.clear();
             items.addAll(library.getArtists());
             getAdapter().notifyDataSetChanged();
+        }
+
+        @Override
+        public void setEnabled(boolean enabled) {
+            // Stays on so it scrolls; see PlaylistShelf.
+            super.setEnabled(true);
         }
     }
 
@@ -1277,12 +1297,14 @@ public class MusicActivity extends BaseFragment implements MainTabsActivity.TabF
             subtitle.setEllipsize(TextUtils.TruncateAt.END);
             subtitle.setTextColor(getThemedColor(Theme.key_windowBackgroundWhiteGrayText));
             addView(subtitle, LayoutHelper.createLinear(sizeDp, LayoutHelper.WRAP_CONTENT));
-            setBackground(Theme.createSimpleSelectorRoundRectDrawable(dp(12), 0, getThemedColor(Theme.key_listSelector)));
+            setBackground(Theme.createSimpleSelectorRoundRectDrawable(dp(16), 0, getThemedColor(Theme.key_listSelector)));
         }
 
         void set(android.graphics.drawable.Drawable cover, CharSequence titleText, CharSequence subtitleText, int live) {
             image.setImageDrawable(cover);
             title.setText(titleText);
+            // A card that showed New playlist (in accent) can come back for a playlist once the shelf scrolls.
+            title.setTextColor(getThemedColor(Theme.key_windowBackgroundWhiteBlackText));
             subtitle.setText(subtitleText);
             subtitle.setVisibility(subtitleText == null ? GONE : VISIBLE);
             liveBadge.setVisibility(live > 0 ? VISIBLE : GONE);
@@ -1293,7 +1315,9 @@ public class MusicActivity extends BaseFragment implements MainTabsActivity.TabF
         }
 
         void setNew(CharSequence text) {
-            image.setImageDrawable(new MusicIcons.NewPlaylistDrawable(getThemedColor(Theme.key_windowBackgroundGray), getThemedColor(Theme.key_featuredStickers_addButton), dp(18)));
+            // A tonal accent tile, like the Add songs button: an action, not an empty cover.
+            final int accent = getThemedColor(Theme.key_featuredStickers_addButton);
+            image.setImageDrawable(new MusicIcons.NewPlaylistDrawable(Theme.multAlpha(accent, 0.12f), accent, dp(18)));
             title.setText(text);
             title.setTextColor(getThemedColor(Theme.key_windowBackgroundWhiteBlueText4));
             subtitle.setVisibility(GONE);
@@ -1353,7 +1377,7 @@ public class MusicActivity extends BaseFragment implements MainTabsActivity.TabF
             subtitle.setEllipsize(TextUtils.TruncateAt.END);
             subtitle.setTextColor(getThemedColor(Theme.key_windowBackgroundWhiteGrayText));
             addView(subtitle, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
-            setBackground(Theme.createSimpleSelectorRoundRectDrawable(dp(12), 0, getThemedColor(Theme.key_listSelector)));
+            setBackground(Theme.createSimpleSelectorRoundRectDrawable(dp(16), 0, getThemedColor(Theme.key_listSelector)));
         }
 
         void set(MusicLibrary.Album album) {

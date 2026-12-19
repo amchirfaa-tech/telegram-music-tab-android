@@ -12,6 +12,7 @@ import android.text.TextUtils;
 
 import org.telegram.messenger.AccountInstance;
 import org.telegram.messenger.AndroidUtilities;
+import org.telegram.messenger.BuildVars;
 import org.telegram.messenger.ChatObject;
 import org.telegram.messenger.FileLog;
 import org.telegram.messenger.LocaleController;
@@ -28,6 +29,7 @@ import org.telegram.tgnet.TLRPC;
 import org.telegram.tgnet.tl.TL_update;
 import org.telegram.ui.ActionBar.BaseFragment;
 
+import java.io.File;
 import java.net.URLDecoder;
 import java.net.URLEncoder;
 import java.util.ArrayList;
@@ -324,12 +326,35 @@ public class MusicCloud implements NotificationCenter.NotificationCenterDelegate
         listeners.remove(listener);
     }
 
+    private static boolean logsChecked;
+
+    /** A build with logs off (an everyday build) deletes the logs a test build of the app left on the phone. */
+    private static void deleteLeftoverLogs() {
+        if (logsChecked || BuildVars.LOGS_ENABLED) {
+            return;
+        }
+        logsChecked = true;
+        Utilities.globalQueue.postRunnable(() -> {
+            final File dir = AndroidUtilities.getLogsDir();
+            final File[] files = dir == null ? null : dir.listFiles();
+            if (files == null) {
+                return;
+            }
+            for (File file : files) {
+                if (file.isFile()) {
+                    file.delete();
+                }
+            }
+        });
+    }
+
     /** Starts listening for the groups' updates. Safe to call often. */
     public void start() {
         if (observing) {
             return;
         }
         observing = true;
+        deleteLeftoverLogs();
         useFallbackLink = MessagesController.getMainSettings(currentAccount).getBoolean("music_link_fallback", false);
         final NotificationCenter nc = NotificationCenter.getInstance(currentAccount);
         nc.addObserver(this, NotificationCenter.didReceiveNewMessages);

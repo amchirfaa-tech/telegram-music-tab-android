@@ -8,7 +8,10 @@ Telegram already carries a lot of people's music in channels, groups and Saved M
 
 1. **Music takes the Settings tab's place** in the bottom bar, in both layouts Telegram uses: News, Chats, Music and Profile for Premium users who have the News tab, and Chats, Contacts, Music and Profile for everyone else. Settings stays complete one tap away on the Profile tab, and a one-time hint says so.
 2. **The Music tab** shows All, Playlists, Artists and Albums, with search; on All, the playlists and artists sit on shelves with **Show all** beside them. **Add** brings songs in from chats and channels, Saved Messages or files on the phone. Chat songs come from Telegram's own music search (`messages.search` with `inputMessagesFilterMusic`), and Music keeps a link to each original message, so nothing is uploaded again. Channel ads that music channels stamp into the artist tag ("Join @channel …") are not shown as artists.
-3. **A playlist opens as a 50/50 split.** The player sits on top: play/pause, seek back and forward 10 s, previous and next, and the members floating around the cover with their Telegram photos. The tracklist sits below: tap a song to play it, drag the handle to reorder.
+3. **A playlist opens with the player on top and its songs below.** The player has a round play/pause button, seek back and forward 10 s, previous and next, and the members floating around the cover with their Telegram photos. The tracklist starts at half height: tap a song to play it, drag a song's handle to reorder.
+   - **The tracklist rises over the player** when you scroll the songs, or drag or tap its header. It stops just under the player's buttons, and only goes as far as its songs need, so a short playlist stays put.
+   - **While it's raised,** a small play button sits in its header.
+   - **To bring the player back,** scroll back past the first song or press Back.
 4. **Playback is the app's own `MediaController`**, so the music bar in chats, the notification and background playback all keep working.
 
 <p>
@@ -57,6 +60,11 @@ Put your own `api_id` and `api_hash` from [my.telegram.org](https://my.telegram.
 
 The APK is `TMessagesProj_App/build/intermediates/apk/afat/debug/app.apk`. Its package is `org.telegram.messenger.beta`, so it installs next to the official app instead of replacing it: copy it to the phone and open it, or use `adb install -r app.apk`. The first build compiles Telegram's native code, about 25 minutes per ABI on an 8-core laptop; later builds take 2 to 4 minutes.
 
+**For everyday use,** add `-PeverydayBuild`:
+- The app isn't debuggable, so a computer on USB can't read its data, the login included.
+- Telegram's debug mode and logs are off, and logs left by an earlier test build are deleted.
+- It keeps the same package and test signing key as the test build, so it installs over it and keeps you signed in.
+
 **On Windows**, upstream ships no `gradlew.bat`, so run the wrapper with Java directly. If the clone's path contains a space, map it to a drive letter first:
 
 ```powershell
@@ -73,6 +81,7 @@ Tested with real accounts on an Android 14 emulator and an Android phone:
 - reordering and reactions;
 - a session started on the emulator and joined from the phone. The phone skipped a song and the emulator followed, and the other way round.
 - The second account, a plain member, added a third person to the group from the phone.
+- Every Music screen in light and dark mode, including a 29-song playlist, with no crash logged.
 
 ## What the patch changes
 
@@ -81,12 +90,13 @@ Tested with real accounts on an Android 14 emulator and an Android phone:
 | `ui/MainTabsActivity.java` | +65 −13 | Music in the Settings tab's place in both tab layouts, using Telegram's existing Music tab icon; the "Settings moved to Profile" hint |
 | `ui/LaunchActivity.java` | +11 | `tg://music` links in chats open the playlist in Music, joining a session |
 | `messenger/MediaController.java` | +69 −2 | `setPlaylistInOrder` and `updatePlaylistInOrder`: play a list in its own order and follow reordering without restarting the song |
-| `res/values/strings.xml` | +142 | The feature's English strings |
-| `messenger/music/` (6 new files) | 4,214 | `MusicCloud` (sharing on groups: control messages, discovery, sessions, member rights), `MusicLibrary` (library and playlists), `MusicPlayer` (playback and shared control of a session), `MusicRanks`, `MusicSync`, `MusicSearch` |
-| `ui/Music/` (13 new files) | 5,519 | The Music tab, the playlist screen with its stage and member bubbles, the song picker, the Add sheet, the new playlist dialog, artist and album pages |
-| `src/test/.../music/` (4 new files) | 369 | 23 JUnit tests for ranks, sync, search, the control messages and artist cleanup: `./gradlew :TMessagesProj:testDebugUnitTest --tests "org.telegram.messenger.music.*"` |
+| `res/values/strings.xml` | +144 | The feature's English strings |
+| `TMessagesProj/build.gradle`, `TMessagesProj_App/build.gradle` | +5 −3 | `-PeverydayBuild`: a build for daily use, not debuggable and without logs |
+| `messenger/music/` (6 new files) | 4,248 | `MusicCloud` (sharing on groups: control messages, discovery, sessions, member rights), `MusicLibrary` (library and playlists), `MusicPlayer` (playback and shared control of a session), `MusicRanks`, `MusicSync`, `MusicSearch` |
+| `ui/Music/` (13 new files) | 5,830 | The Music tab, the playlist screen with its stage, member bubbles and rising tracklist, the song picker, the Add sheet, the new playlist dialog, artist and album pages |
+| `src/test/.../music/` (4 new files) | 431 | 25 JUnit tests: ranks, sync, search, the control messages (including damaged or hostile ones) and artist cleanup. Run them with `./gradlew :TMessagesProj:testDebugUnitTest --tests "org.telegram.messenger.music.*"` |
 
-In all, 27 files and about 10,400 lines. The changed and new Java files are also included under [`TMessagesProj/`](TMessagesProj) for browsing; the strings are in the patch.
+In all, 29 files and about 10,800 lines. The changed and new Java files are also included under [`TMessagesProj/`](TMessagesProj) for browsing; the strings and Gradle changes are in the patch.
 
 ## Limits
 

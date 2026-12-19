@@ -404,10 +404,11 @@ public class MusicPickSongsActivity extends BaseFragment {
             } catch (Exception e) {
                 FileLog.e(e);
             }
-            // Embedded cover art, for the first files on the list.
+            // Embedded cover art, for the first files on the list, at row size: a few hundred full-size covers at
+            // once could run the phone out of memory.
             final ArrayList<android.graphics.Bitmap> covers = new ArrayList<>();
             for (int i = 0; i < found.size(); i++) {
-                covers.add(i < 200 ? MusicLibrary.readEmbeddedCover(found.get(i)[2], 512) : null);
+                covers.add(i < 80 ? MusicLibrary.readEmbeddedCover(found.get(i)[2], 160) : null);
             }
             AndroidUtilities.runOnUIThread(() -> {
                 loading = false;

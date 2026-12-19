@@ -52,6 +52,8 @@ public class MusicTrackCell extends FrameLayout {
     private boolean highlighted;
     private boolean selectable;
     private final Paint highlightPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint currentPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final android.graphics.RectF tintRect = new android.graphics.RectF();
     private float highlightAlpha;
     /** Accessibility actions added for reordering, so a recycled row can drop them. */
     public int accessibilityMoveUp;
@@ -63,7 +65,7 @@ public class MusicTrackCell extends FrameLayout {
         setWillNotDraw(false);
 
         cover = new BackupImageView(context);
-        cover.setRoundRadius(dp(10));
+        cover.setRoundRadius(dp(12));
         addView(cover, LayoutHelper.createFrame(44, 44, Gravity.CENTER_VERTICAL | (LocaleController.isRTL ? Gravity.RIGHT : Gravity.LEFT), 16, 0, 16, 0));
 
         equalizer = new EqualizerView(context);
@@ -121,7 +123,9 @@ public class MusicTrackCell extends FrameLayout {
         final int icon = Theme.getColor(Theme.key_windowBackgroundWhiteGrayIcon, resourcesProvider);
         menuButton.setColorFilter(icon);
         dragHandle.setColorFilter(icon);
-        highlightPaint.setColor(Theme.getColor(Theme.key_featuredStickers_addButton, resourcesProvider));
+        final int accent = Theme.getColor(Theme.key_featuredStickers_addButton, resourcesProvider);
+        highlightPaint.setColor(accent);
+        currentPaint.setColor(Theme.multAlpha(accent, 0.1f));
     }
 
     @Override
@@ -174,10 +178,10 @@ public class MusicTrackCell extends FrameLayout {
         } else {
             subtitleView.setCompoundDrawables(null, null, null, null);
         }
-        MusicArt.setTrackCover(cover, track, messageObject, 44, 10);
+        MusicArt.setTrackCover(cover, track, messageObject, 44, 12);
         needDivider = divider;
         updateRightPadding();
-        setWillNotDraw(!divider && !highlighted);
+        setWillNotDraw(!divider && !highlighted && !current);
         invalidate();
     }
 
@@ -232,13 +236,15 @@ public class MusicTrackCell extends FrameLayout {
         return selectable && checkBox.isChecked();
     }
 
-    /** The song playing now: an accent title and moving bars over the cover. */
+    /** The song playing now: a soft accent tile behind the row, an accent title and moving bars over the cover. */
     public void setCurrent(boolean current, boolean playing) {
         this.current = current;
         equalizer.setVisibility(current ? VISIBLE : GONE);
         equalizer.setPlaying(current && playing);
         titleView.setTextColor(Theme.getColor(current ? Theme.key_windowBackgroundWhiteBlueText2 : Theme.key_windowBackgroundWhiteBlackText, resourcesProvider));
         titleView.setTypeface(current ? AndroidUtilities.bold() : null);
+        setWillNotDraw(!needDivider && !highlighted && !current);
+        invalidate();
     }
 
     /** A brief accent wash for a song that was just added. */
@@ -254,9 +260,14 @@ public class MusicTrackCell extends FrameLayout {
 
     @Override
     protected void onDraw(Canvas canvas) {
+        // Both tints are tiles inset from the edges, rounded like the cards around them.
+        tintRect.set(dp(6), dp(3), getWidth() - dp(6), getHeight() - dp(3));
+        if (current) {
+            canvas.drawRoundRect(tintRect, dp(16), dp(16), currentPaint);
+        }
         if (highlighted && highlightAlpha > 0) {
             highlightPaint.setAlpha((int) (0x22 * highlightAlpha));
-            canvas.drawRect(0, 0, getWidth(), getHeight(), highlightPaint);
+            canvas.drawRoundRect(tintRect, dp(16), dp(16), highlightPaint);
         }
         if (needDivider) {
             final Paint divider = Theme.getThemePaint(Theme.key_paint_divider, resourcesProvider);

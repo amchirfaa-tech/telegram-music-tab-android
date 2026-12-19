@@ -79,6 +79,46 @@ public class MusicCloudTest {
     }
 
     @Test
+    public void survivesWhateverAGroupMemberSends() {
+        // Anyone in a playlist's group can post a Music link: a damaged or hostile one must never crash a reader.
+        final String[] samples = {
+            "v=1&a=live&m=99999999999999999999&p=-5&s=2",
+            "v=1&a=live&p=9223372036854775807&t=-9223372036854775808",
+            "v=1&a=card&h=1.2.3&e=%",
+            "v=1&a=card&h=abc.def&e=%E0%A4%A",
+            "v=1&a=order&o=" + repeat("zzzzzzz.", 5000),
+            "v=1&a=card&e=" + repeat("%F0%9F%8E%89", 1000),
+            "&&&===&v=1=1&a",
+            "=1&=2&a=live&v=1",
+            "v=1&a=",
+        };
+        for (String sample : samples) {
+            MusicCloud.parseQuery(sample);
+        }
+        final java.util.Random random = new java.util.Random(7);
+        final String alphabet = "v=1&a=livecardorder%.-mpstxheo0123456789zZ!";
+        for (int i = 0; i < 20000; i++) {
+            final StringBuilder sb = new StringBuilder();
+            final int n = random.nextInt(60);
+            for (int k = 0; k < n; k++) {
+                sb.append(alphabet.charAt(random.nextInt(alphabet.length())));
+            }
+            MusicCloud.parseQuery(sb.toString());
+            MusicCloud.decodeIds(sb.toString());
+        }
+        // A number too big for an int is a skipped id, not a crash.
+        assertArrayEquals(new int[0], MusicCloud.decodeIds("zzzzzzz"));
+    }
+
+    private static String repeat(String s, int times) {
+        final StringBuilder sb = new StringBuilder(s.length() * times);
+        for (int i = 0; i < times; i++) {
+            sb.append(s);
+        }
+        return sb.toString();
+    }
+
+    @Test
     public void readsArtistAndTitleFromChannelCaptions() {
         final MusicLibrary.Track track = new MusicLibrary.Track();
         track.title = "SHUKRI JAMAL";
@@ -107,6 +147,9 @@ public class MusicCloudTest {
         assertNull(MusicLibrary.cleanArtist("t.me/somechannel"));
         assertNull(MusicLibrary.cleanArtist("  "));
         assertNull(MusicLibrary.cleanArtist(null));
+        // Android's placeholder for a file without an artist is no artist.
+        assertNull(MusicLibrary.cleanArtist("<unknown>"));
+        assertNull(MusicLibrary.cleanArtist("Unknown"));
         assertEquals("Maal Mallisa", MusicLibrary.cleanArtist("Maal Mallisa @B2mvcd"));
         assertEquals("Nova Lane", MusicLibrary.cleanArtist("Nova Lane"));
         assertEquals("Ali Birra", MusicLibrary.cleanArtist(" Ali Birra "));
