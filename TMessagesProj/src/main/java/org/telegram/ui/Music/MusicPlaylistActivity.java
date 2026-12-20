@@ -692,7 +692,31 @@ public class MusicPlaylistActivity extends BaseFragment implements MusicLibrary.
                 join();
             }
             announceRemoteControl();
+            announceOtherVersions();
         }
+    }
+
+    private String shownVersions;
+
+    /**
+     * In a session, says who has an older or newer build of the app: phones on different builds can pick songs
+     * differently, so the music would not stay the same for everyone. Once per screen for the same people.
+     */
+    private void announceOtherVersions() {
+        if (playlist == null || !cloud.inSession(playlist)) {
+            return;
+        }
+        final ArrayList<Long> older = cloud.olderAppMembers(playlist);
+        final boolean newer = cloud.newerAppSeen(playlist);
+        final String key = older + (newer ? "+newer" : "");
+        if (older.isEmpty() && !newer || key.equals(shownVersions)) {
+            return;
+        }
+        shownVersions = key;
+        final String text = !older.isEmpty()
+            ? LocaleController.formatString(older.size() == 1 ? R.string.MusicTabOlderAppOne : R.string.MusicTabOlderAppMany, MusicFormat.joinNames(older))
+            : getString(R.string.MusicTabNewerApp);
+        BulletinFactory.of(this).createSimpleBulletin(R.raw.info, text).setDuration(org.telegram.ui.Components.Bulletin.DURATION_PROLONG).show();
     }
 
     private long shownControllerId;

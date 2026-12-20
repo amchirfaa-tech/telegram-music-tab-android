@@ -65,9 +65,17 @@ public class MusicCloud implements NotificationCenter.NotificationCenterDelegate
     public static final String PRESENCE = "🔥";
     /** Reactions for the song playing: all among Telegram's standard reactions. */
     public static final String[] SONG_REACTIONS = {"🔥", "❤", "🎉", "😍", "👏", "🤩"};
+    /**
+     * This app's Listening Together behaviour, sent with each session message as {@code b}. Messages without it come from
+     * builds before December 20, 2026. Phones on different builds can pick songs differently, so the app tells the user
+     * who should update.
+     */
+    public static final int APP_BUILD = 3;
 
     /** A session message nobody edited for this long is over: its host left without ending it. */
     private static final int STALE_SECONDS = 12 * 60;
+    /** How long the last clock someone set still says what a session plays, if the others are still in it. */
+    static final int STATE_SECONDS = 6 * 60 * 60;
     private static final long HEARTBEAT_MS = 4 * 60 * 1000L;
     private static final long REFRESH_MS = 45 * 1000L;
     private static final long DISCOVER_MS = 2 * 60 * 1000L;
@@ -115,6 +123,8 @@ public class MusicCloud implements NotificationCenter.NotificationCenterDelegate
         public long positionMs;
         public boolean playing;
         public boolean ended;
+        /** The sender's {@link #APP_BUILD}; 0 for builds before it was sent. */
+        public int build;
         public TLRPC.Message message;
 
         int lastActive() {
@@ -174,6 +184,7 @@ public class MusicCloud implements NotificationCenter.NotificationCenterDelegate
         }
         final Control c = new Control();
         c.t = parseLong(q.get("t"));
+        c.build = (int) Math.max(0, Math.min(Integer.MAX_VALUE, parseLong(q.get("b"))));
         switch (a) {
             case "card":
                 c.kind = Control.CARD;
@@ -310,6 +321,10 @@ public class MusicCloud implements NotificationCenter.NotificationCenterDelegate
     private MusicSync.Clock lastPublished;
     private long lastPublish;
     private int beats;
+    /** Session messages Telegram did not take in a row, and until when it asked to wait before the next one. */
+    private int publishFailures;
+    private long waitUntil;
+    private static final int MAX_PUBLISH_RETRIES = 5;
 
     private MusicCloud(int account) {
         currentAccount = account;
@@ -600,6 +615,8 @@ public class MusicCloud implements NotificationCenter.NotificationCenterDelegate
         req.from_peer = mc().getInputPeer(run.get(0).dialogId);
         req.to_peer = peer(p.chatId);
         req.silent = true;
+        // A song a friend sent in a private chat goes to the group without their name on it: that chat stays private.
+        req.drop_author = run.get(0).dialogId > 0 && run.get(0).dialogId != me();
         for (MusicLibrary.Track track : run) {
             req.id.add(track.messageId);
             req.random_id.add(Utilities.random.nextLong());
@@ -708,7 +725,7 @@ public class MusicCloud implements NotificationCenter.NotificationCenterDelegate
                 }
             }
             final String text = "↕️ " + getString(R.string.MusicTabOrderText) + " " + HASHTAG;
-            final String query = "v=1&a=order&c=" + p.chatId + "&t=" + p.orderT + "&o=" + encodeIds(ids);
+            final String query = "v=1&a=order&c=" + p.chatId + "&t=" + p.orderT + "&o=" + encodeIds(ids) + "&b=" + APP_BUILD;
             upsertControl(p.chatId, p.myOrderMsgId, text, 0, 2, query, null, true, message -> {
                 if (message != null && message.id != p.myOrderMsgId) {
                     p.myOrderMsgId = message.id;
@@ -763,6 +780,25 @@ public class MusicCloud implements NotificationCenter.NotificationCenterDelegate
     }
 
     /**
+     * What a session plays: the newest clock anyone set, even if its author's phone has gone quiet since (it projects
+     * forward the same way on every phone). Staleness only decides who is still listening. Were stale clocks dropped
+     * here, each phone would fall back to a different older one, its own always included, and two phones could both
+     * play on as if in control, at different points of the same song.
+     */
+    static Control newestState(Collection<Control> lives, int nowSec, long me, boolean joined) {
+        Control state = null;
+        for (Control c : lives) {
+            if (c.song == 0 || c.fromId == me && !joined || nowSec - c.lastActive() > STATE_SECONDS) {
+                continue;
+            }
+            if (state == null || c.t > state.t) {
+                state = c;
+            }
+        }
+        return state;
+    }
+
+    /**
      * The playlist's session, or null when nobody listens together. Anyone in it can play, pause, seek or skip: the
      * newest control message (by the clock it carries) says what plays, so everyone follows whoever pressed last. The
      * listeners are the members whose control messages are still on, and those who reacted to one with
@@ -776,14 +812,11 @@ public class MusicCloud implements NotificationCenter.NotificationCenterDelegate
         final int nowSec = cm().getCurrentTime();
         final boolean joined = sessionChatId == p.chatId;
         final long me = me();
-        Control state = null;
+        final Control state = newestState(rt.lives.values(), nowSec, me, joined);
         final ArrayList<Long> present = new ArrayList<>();
         for (Control c : rt.lives.values()) {
             if (!isFresh(p, c, nowSec)) {
                 continue;
-            }
-            if (c.song != 0 && (state == null || c.t > state.t)) {
-                state = c;
             }
             if (!c.ended && !present.contains(c.fromId)) {
                 present.add(c.fromId);
@@ -818,6 +851,36 @@ public class MusicCloud implements NotificationCenter.NotificationCenterDelegate
         return s;
     }
 
+    /** Members whose recent session message came from an older build of the app than this one. */
+    public ArrayList<Long> olderAppMembers(MusicLibrary.Playlist p) {
+        final ArrayList<Long> ids = new ArrayList<>();
+        if (p == null || !p.isShared()) {
+            return ids;
+        }
+        final int nowSec = cm().getCurrentTime();
+        final long me = me();
+        for (Control c : runtime(p.chatId).lives.values()) {
+            if (c.fromId != me && c.build < APP_BUILD && isFresh(p, c, nowSec) && !ids.contains(c.fromId)) {
+                ids.add(c.fromId);
+            }
+        }
+        return ids;
+    }
+
+    /** Whether a recent session message came from a newer build of the app than this one. */
+    public boolean newerAppSeen(MusicLibrary.Playlist p) {
+        if (p == null || !p.isShared()) {
+            return false;
+        }
+        final int nowSec = cm().getCurrentTime();
+        for (Control c : runtime(p.chatId).lives.values()) {
+            if (c.build > APP_BUILD && isFresh(p, c, nowSec)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     /** Whether anyone in the session still has a session message on (not only reactions). */
     public boolean hasLiveAuthor(MusicLibrary.Playlist p) {
         if (p == null || !p.isShared()) {
@@ -843,6 +906,7 @@ public class MusicCloud implements NotificationCenter.NotificationCenterDelegate
         sessionChatId = p.chatId;
         p.together = true;
         lastPublished = null;
+        publishFailures = 0;
         keepPresence(p);
         scheduleHeartbeat();
         notifySession(p);
@@ -887,7 +951,7 @@ public class MusicCloud implements NotificationCenter.NotificationCenterDelegate
         rt.lives.put(me(), local);
         notifySession(p);
         AndroidUtilities.cancelRunOnUIThread(publishRunnable);
-        final long wait = Math.max(0, 1200 - (SystemClock.elapsedRealtime() - lastPublish));
+        final long wait = Math.max(Math.max(0, 1200 - (SystemClock.elapsedRealtime() - lastPublish)), waitUntil - SystemClock.elapsedRealtime());
         AndroidUtilities.runOnUIThread(publishRunnable, Math.max(250, wait));
     }
 
@@ -923,6 +987,7 @@ public class MusicCloud implements NotificationCenter.NotificationCenterDelegate
     private Control liveControl(MusicLibrary.Playlist p, MusicSync.Clock clock, boolean ended) {
         final Control c = new Control();
         c.kind = Control.LIVE;
+        c.build = APP_BUILD;
         c.chatId = p.chatId;
         c.fromId = me();
         c.messageId = p.myLiveMsgId;
@@ -949,13 +1014,30 @@ public class MusicCloud implements NotificationCenter.NotificationCenterDelegate
         final String songName = track == null ? "" : (artist == null ? track.title : track.title + " — " + artist);
         final String text = ended ? lead + " " + HASHTAG : lead + ": " + songName + " " + HASHTAG;
         final String query = "v=1&a=live&c=" + p.chatId + "&t=" + clock.at + "&m=" + song + "&p=" + (long) (clock.position * 1000)
-            + "&s=" + (clock.playing ? 1 : 0) + (ended ? "&x=1" : "") + (beat > 0 ? "&h=" + beat : "");
+            + "&s=" + (clock.playing ? 1 : 0) + (ended ? "&x=1" : "") + (beat > 0 ? "&h=" + beat : "") + "&b=" + APP_BUILD;
         final int messageId = p.myLiveMsgId;
         // Starting a session tells the group; taking over or keeping it going stays quiet.
         final Session s = activeSession(p);
         final boolean silent = messageId != 0 || ended || s != null && s.listeners.size() > 1;
         upsertControl(p.chatId, messageId, text, 0, lead.length(), query, null, silent, message -> {
-            if (!ended && message != null && message.id != p.myLiveMsgId && sessionChatId == p.chatId) {
+            if (ended) {
+                return;
+            }
+            if (message == null) {
+                // Telegram did not take it (too many edits at once, slow mode, no network). This phone already goes by
+                // its new state, so the others must get it too: send the newest state again shortly.
+                if (sessionChatId == p.chatId && publishFailures < MAX_PUBLISH_RETRIES) {
+                    publishFailures++;
+                    if (pendingClock == null) {
+                        pendingClock = clock;
+                    }
+                    AndroidUtilities.cancelRunOnUIThread(publishRunnable);
+                    AndroidUtilities.runOnUIThread(publishRunnable, Math.max(3000L * publishFailures, waitUntil - SystemClock.elapsedRealtime()));
+                }
+                return;
+            }
+            publishFailures = 0;
+            if (message.id != p.myLiveMsgId && sessionChatId == p.chatId) {
                 p.myLiveMsgId = message.id;
                 library.saveSoon();
             }
@@ -995,7 +1077,7 @@ public class MusicCloud implements NotificationCenter.NotificationCenterDelegate
             sendLive(p, last, true, 0);
         } else {
             final String lead = "🎧 " + getString(R.string.MusicTabLiveEnded);
-            editControl(p.chatId, id, lead + " " + HASHTAG, 0, lead.length(), "v=1&a=live&c=" + p.chatId + "&t=0&x=1", null, null);
+            editControl(p.chatId, id, lead + " " + HASHTAG, 0, lead.length(), "v=1&a=live&c=" + p.chatId + "&t=0&x=1&b=" + APP_BUILD, null, null);
         }
         p.myLiveMsgId = 0;
         lastPublished = null;
@@ -1080,11 +1162,24 @@ public class MusicCloud implements NotificationCenter.NotificationCenterDelegate
                 }
             } else if (err != null) {
                 FileLog.e("music: control message failed " + err.text);
+                noteWait(err);
             }
             if (done != null) {
                 done.run(message);
             }
         }));
+    }
+
+    /** Remembers how long Telegram asked to wait (a flood wait or slow mode), so the next session message waits too. */
+    private void noteWait(TLRPC.TL_error err) {
+        if (err == null || err.text == null) {
+            return;
+        }
+        final int underscore = err.text.lastIndexOf('_');
+        if ((err.text.startsWith("FLOOD_WAIT") || err.text.startsWith("SLOWMODE_WAIT") || err.text.startsWith("FLOOD_PREMIUM_WAIT")) && underscore > 0) {
+            final long seconds = Math.min(300, Math.max(1, parseLong(err.text.substring(underscore + 1))));
+            waitUntil = Math.max(waitUntil, SystemClock.elapsedRealtime() + seconds * 1000L);
+        }
     }
 
     private void editControl(long chatId, int messageId, String text, int linkOffset, int linkLength, String query, TLRPC.MessageEntity extra, Utilities.Callback<TLRPC.TL_error> done) {
@@ -1103,6 +1198,7 @@ public class MusicCloud implements NotificationCenter.NotificationCenterDelegate
                 mc().processUpdates((TLRPC.Updates) res, false);
             } else if (err != null && !"MESSAGE_NOT_MODIFIED".equals(err.text)) {
                 FileLog.e("music: edit failed " + err.text);
+                noteWait(err);
             }
             if (done != null) {
                 done.run(res instanceof TLRPC.Updates || err != null && "MESSAGE_NOT_MODIFIED".equals(err.text) ? null : err);

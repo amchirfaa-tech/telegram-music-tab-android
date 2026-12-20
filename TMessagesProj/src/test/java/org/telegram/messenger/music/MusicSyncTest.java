@@ -1,6 +1,7 @@
 package org.telegram.messenger.music;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
@@ -53,6 +54,23 @@ public class MusicSyncTest {
         assertEquals(3, pos.position, EPS);
         assertNull(MusicSync.positionAt(null, 0, ORDER));
         assertNull(MusicSync.positionAt(new MusicSync.Clock("a", 0, true, 0), 0, Collections.emptyList()));
+    }
+
+    @Test
+    public void aPhoneAMomentAheadWaitsForTheSession() {
+        // "a" is 100 s long. The session is 1.5 s from its end; a phone whose copy of "a" already ended plays "b".
+        final MusicSync.Position nearEnd = new MusicSync.Position("a", 0, 98.5);
+        assertTrue(MusicSync.isJustAhead(ORDER, nearEnd, "b", 3));
+        // Further from the end, or a different song, or the same song: the phone is out of step and syncs.
+        assertFalse(MusicSync.isJustAhead(ORDER, new MusicSync.Position("a", 0, 60), "b", 3));
+        assertFalse(MusicSync.isJustAhead(ORDER, nearEnd, "c", 3));
+        assertFalse(MusicSync.isJustAhead(ORDER, nearEnd, "a", 3));
+        // The last song wraps around to the first, as the party queue does.
+        assertTrue(MusicSync.isJustAhead(ORDER, new MusicSync.Position("c", 2, 29), "a", 3));
+        // A one-song playlist always plays the same song: nothing to wait for.
+        assertFalse(MusicSync.isJustAhead(Collections.singletonList(new MusicSync.Entry("a", 100)), nearEnd, "a", 3));
+        assertFalse(MusicSync.isJustAhead(ORDER, null, "b", 3));
+        assertFalse(MusicSync.isJustAhead(ORDER, new MusicSync.Position("a", 7, 99), "b", 3));
     }
 
     @Test

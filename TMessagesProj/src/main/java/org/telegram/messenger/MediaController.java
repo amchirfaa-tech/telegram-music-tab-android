@@ -2965,10 +2965,9 @@ public class MediaController implements AudioManager.OnAudioFocusChangeListener,
         playlistInOrder = true;
         forceLoopCurrentPlaylist = true;
         playlist.addAll(ordered);
+        // Always in the playlist's own order, whatever the shuffle and order settings of the app's player: in Listening
+        // Together every phone must pick the same next song.
         currentPlaylistNum = index;
-        if (SharedConfig.shuffleMusic) {
-            buildShuffledPlayList();
-        }
         return playMessage(current);
     }
 
@@ -2993,12 +2992,11 @@ public class MediaController implements AudioManager.OnAudioFocusChangeListener,
         playlist.clear();
         playlist.addAll(ordered);
         if (index >= 0) {
+            // The song playing keeps its own object in the list, so lookups by object still find it.
+            playlist.set(index, playingMessageObject);
             currentPlaylistNum = index;
         } else {
             currentPlaylistNum = Math.max(0, Math.min(currentPlaylistNum, playlist.size() - 1));
-        }
-        if (SharedConfig.shuffleMusic) {
-            buildShuffledPlayList();
         }
     }
 
@@ -3058,7 +3056,7 @@ public class MediaController implements AudioManager.OnAudioFocusChangeListener,
     }
 
     private void playNextMessageWithoutOrder(boolean byStop) {
-        ArrayList<MessageObject> currentPlayList = SharedConfig.shuffleMusic ? shuffledPlaylist : playlist;
+        ArrayList<MessageObject> currentPlayList = SharedConfig.shuffleMusic && !playlistInOrder ? shuffledPlaylist : playlist;
 
         if (byStop && (SharedConfig.repeatMode == 2 || SharedConfig.repeatMode == 1 && currentPlayList.size() == 1) && !forceLoopCurrentPlaylist) {
             cleanupPlayer(false, false);
@@ -3124,7 +3122,7 @@ public class MediaController implements AudioManager.OnAudioFocusChangeListener,
     }
 
     public void playPreviousMessage() {
-        ArrayList<MessageObject> currentPlayList = SharedConfig.shuffleMusic ? shuffledPlaylist : playlist;
+        ArrayList<MessageObject> currentPlayList = SharedConfig.shuffleMusic && !playlistInOrder ? shuffledPlaylist : playlist;
         if (currentPlayList.isEmpty() || currentPlaylistNum < 0 || currentPlaylistNum >= currentPlayList.size()) {
             return;
         }
@@ -3144,7 +3142,11 @@ public class MediaController implements AudioManager.OnAudioFocusChangeListener,
     
     // saved music lists and Music tab playlists are stored top to bottom, while chat playlists are stored oldest first
     private boolean isPlaylistOrderReversed() {
-        return currentSavedMusicList != null || playlistInOrder ? !SharedConfig.playOrderReversed : SharedConfig.playOrderReversed;
+        if (playlistInOrder) {
+            // Music tab playlists always go top to bottom, like the list shows them, whatever the order setting.
+            return true;
+        }
+        return currentSavedMusicList != null ? !SharedConfig.playOrderReversed : SharedConfig.playOrderReversed;
     }
 
     private boolean traversePlaylist(ArrayList<MessageObject> playlist, int direction) {
@@ -3211,7 +3213,7 @@ public class MediaController implements AudioManager.OnAudioFocusChangeListener,
         if (!DownloadController.getInstance(currentAccount).canDownloadNextTrack()) {
             return;
         }
-        ArrayList<MessageObject> currentPlayList = SharedConfig.shuffleMusic ? shuffledPlaylist : playlist;
+        ArrayList<MessageObject> currentPlayList = SharedConfig.shuffleMusic && !playlistInOrder ? shuffledPlaylist : playlist;
         if (currentPlayList == null || currentPlayList.size() < 2) {
             return;
         }
@@ -4376,7 +4378,8 @@ public class MediaController implements AudioManager.OnAudioFocusChangeListener,
     public void setPlaybackOrderType(int type) {
         boolean oldShuffle = SharedConfig.shuffleMusic;
         SharedConfig.setPlaybackOrderType(type);
-        if (oldShuffle != SharedConfig.shuffleMusic) {
+        // A Music tab playlist keeps its own order: the shuffle setting applies again with the next chat playlist.
+        if (oldShuffle != SharedConfig.shuffleMusic && !playlistInOrder) {
             if (SharedConfig.shuffleMusic) {
                 buildShuffledPlayList();
             } else {
@@ -7272,7 +7275,7 @@ public class MediaController implements AudioManager.OnAudioFocusChangeListener,
         savedMusicPlaylistState = null;
 
 
-        final ArrayList<MessageObject> currentPlayList = SharedConfig.shuffleMusic ? shuffledPlaylist : playlist;
+        final ArrayList<MessageObject> currentPlayList = SharedConfig.shuffleMusic && !playlistInOrder ? shuffledPlaylist : playlist;
         if (currentPlayList == null) {
             return false;
         }

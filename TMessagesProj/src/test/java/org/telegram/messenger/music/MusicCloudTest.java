@@ -78,6 +78,45 @@ public class MusicCloudTest {
         assertArrayEquals(new int[0], MusicCloud.decodeIds(null));
     }
 
+    private static MusicCloud.Control live(long from, long t, int song, int lastActive) {
+        final MusicCloud.Control c = new MusicCloud.Control();
+        c.kind = MusicCloud.Control.LIVE;
+        c.fromId = from;
+        c.t = t;
+        c.song = song;
+        c.date = lastActive;
+        return c;
+    }
+
+    @Test
+    public void everyPhoneFollowsTheNewestClockEvenWhenItsAuthorWentQuiet() {
+        final int now = 1_000_000;
+        // 7 pressed play 20 minutes ago (their phone has not edited since); 8's clock is older but was edited recently.
+        final MusicCloud.Control quiet = live(7, 5_000, 42, now - 20 * 60);
+        final MusicCloud.Control older = live(8, 4_000, 41, now - 60);
+        final MusicCloud.Control mine = live(9, 3_000, 40, now - 30);
+        // The newest clock says what plays on every phone, 9's own included: nobody falls back to an older one.
+        assertEquals(quiet, MusicCloud.newestState(Arrays.asList(older, quiet, mine), now, 9, true));
+        assertEquals(quiet, MusicCloud.newestState(Arrays.asList(mine, quiet, older), now, 8, true));
+        // This phone's own clock counts only while it is in the session.
+        final MusicCloud.Control mineNewest = live(9, 9_000, 40, now - 30);
+        assertEquals(mineNewest, MusicCloud.newestState(Arrays.asList(older, mineNewest), now, 9, true));
+        assertEquals(older, MusicCloud.newestState(Arrays.asList(older, mineNewest), now, 9, false));
+        // Hours-old clocks and messages without a song (an ended session) say nothing.
+        assertNull(MusicCloud.newestState(Arrays.asList(live(7, 5_000, 42, now - MusicCloud.STATE_SECONDS - 1)), now, 9, true));
+        assertNull(MusicCloud.newestState(Arrays.asList(live(7, 5_000, 0, now)), now, 9, true));
+    }
+
+    @Test
+    public void readsWhichBuildSentAMessage() {
+        // Builds before the marker send none: they count as build 0, so the app can ask those people to update.
+        assertEquals(0, MusicCloud.parseQuery("v=1&a=live&c=9&t=5&m=42&p=0&s=1").build);
+        assertEquals(MusicCloud.APP_BUILD, MusicCloud.parseQuery("v=1&a=live&c=9&t=5&m=42&p=0&s=1&b=" + MusicCloud.APP_BUILD).build);
+        assertEquals(7, MusicCloud.parseQuery("v=1&a=order&c=9&t=5&o=1.2&b=7").build);
+        assertEquals(0, MusicCloud.parseQuery("v=1&a=live&c=9&b=-4").build);
+        assertEquals(Integer.MAX_VALUE, MusicCloud.parseQuery("v=1&a=live&c=9&b=99999999999").build);
+    }
+
     @Test
     public void survivesWhateverAGroupMemberSends() {
         // Anyone in a playlist's group can post a Music link: a damaged or hostile one must never crash a reader.

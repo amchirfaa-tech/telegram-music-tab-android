@@ -35,6 +35,7 @@ import org.telegram.messenger.LocaleController;
 import org.telegram.messenger.MessageObject;
 import org.telegram.messenger.R;
 import org.telegram.messenger.UserConfig;
+import org.telegram.messenger.UserObject;
 import org.telegram.messenger.Utilities;
 import org.telegram.messenger.music.MusicLibrary;
 import org.telegram.messenger.music.MusicPlayer;
@@ -62,14 +63,19 @@ import java.util.List;
 
 /**
  * Picks songs to add, from a chat's Music section (the existing {@code messages.search} with
- * {@code inputMessagesFilterMusic}), from Saved Messages, from files on the phone, or, for a playlist, from Music
- * itself. Songs already in Music are marked; adding them again changes nothing.
+ * {@code inputMessagesFilterMusic}), from Saved Messages, from what friends sent in private chats (the same filter in
+ * {@code messages.searchGlobal}, people's chats only), from files on the phone, or, for a playlist, from Music itself.
+ * Songs already in Music are marked; adding them again changes nothing.
  */
 public class MusicPickSongsActivity extends BaseFragment {
 
     private static final int SOURCE_CHAT = 0;
     private static final int SOURCE_PHONE = 1;
     private static final int SOURCE_LIBRARY = 2;
+    private static final int SOURCE_FRIENDS = 3;
+
+    /** Pages of friends' songs read without scrolling, so search covers more than the first screen. */
+    private static final int FRIENDS_AUTO_PAGES = 5;
 
     private static final int MENU_SEARCH = 1;
     private static final int MENU_SELECT_ALL = 2;
@@ -96,12 +102,23 @@ public class MusicPickSongsActivity extends BaseFragment {
         return new MusicPickSongsActivity(args);
     }
 
+    /** Songs contacts and other people sent this user in private chats, newest first, each with who sent it. */
+    public static MusicPickSongsActivity forFriends(String playlistId) {
+        final Bundle args = new Bundle();
+        args.putInt("source", SOURCE_FRIENDS);
+        args.putString("playlist_id", playlistId);
+        return new MusicPickSongsActivity(args);
+    }
+
     /** One song in the list: a message from a chat or a file, wrapped as a playable message. */
     private static final class Entry {
         MessageObject messageObject;
         MusicLibrary.Track track;
         String title;
         String performer;
+        /** For songs from friends: who sent it, and their first name (shown, and found by search). */
+        long fromId;
+        String fromName;
     }
 
     private int source;
@@ -124,6 +141,13 @@ public class MusicPickSongsActivity extends BaseFragment {
     private boolean endReached;
     private int requestId = -1;
     private int totalCount = -1;
+    /** Where the next page of friends' songs starts, as {@code messages.searchGlobal} pages. */
+    private int friendsRate;
+    private TLRPC.InputPeer friendsOffsetPeer;
+    private int friendsOffsetId;
+    private int friendsPages;
+    private int friendsSeen;
+    private final HashSet<Long> friendsDocuments = new HashSet<>();
 
     public MusicPickSongsActivity(Bundle args) {
         super(args);
@@ -167,6 +191,9 @@ public class MusicPickSongsActivity extends BaseFragment {
         }
         if (source == SOURCE_LIBRARY) {
             return getString(R.string.MusicTabFromMusic);
+        }
+        if (source == SOURCE_FRIENDS) {
+            return getString(R.string.MusicTabFromFriends);
         }
         if (dialogId == UserConfig.getInstance(currentAccount).getClientUserId()) {
             return getString(R.string.SavedMessages);
@@ -256,8 +283,12 @@ public class MusicPickSongsActivity extends BaseFragment {
             @Override
             public void onScrolled(RecyclerView recyclerView, int dx, int dy) {
                 final LinearLayoutManager lm = (LinearLayoutManager) listView.getLayoutManager();
-                if (source == SOURCE_CHAT && !loading && !endReached && lm.findLastVisibleItemPosition() > shown.size() - 10) {
-                    loadChat();
+                if (!loading && !endReached && lm.findLastVisibleItemPosition() > shown.size() - 10) {
+                    if (source == SOURCE_CHAT) {
+                        loadChat();
+                    } else if (source == SOURCE_FRIENDS) {
+                        loadFriends();
+                    }
                 }
             }
         });
@@ -309,11 +340,85 @@ public class MusicPickSongsActivity extends BaseFragment {
     private void load() {
         if (source == SOURCE_CHAT) {
             loadChat();
+        } else if (source == SOURCE_FRIENDS) {
+            loadFriends();
         } else if (source == SOURCE_PHONE) {
             loadPhone();
         } else {
             loadLibrary();
         }
+    }
+
+    /**
+     * Songs friends sent this user in private chats: Telegram's global search for music in people's chats. Songs the
+     * user sent, Saved Messages, bots and Telegram's service notifications are left out, and a song sent several times
+     * shows once, newest first.
+     */
+    private void loadFriends() {
+        if (loading || endReached) {
+            return;
+        }
+        loading = true;
+        showLoading(true);
+        final TLRPC.TL_messages_searchGlobal req = new TLRPC.TL_messages_searchGlobal();
+        req.q = "";
+        req.filter = new TLRPC.TL_inputMessagesFilterMusic();
+        req.users_only = true;
+        req.limit = 100;
+        req.offset_rate = friendsRate;
+        req.offset_id = friendsOffsetId;
+        req.offset_peer = friendsOffsetPeer != null ? friendsOffsetPeer : new TLRPC.TL_inputPeerEmpty();
+        requestId = getConnectionsManager().sendRequestTyped(req, AndroidUtilities::runOnUIThread, (res, err) -> {
+            requestId = -1;
+            loading = false;
+            if (res == null) {
+                endReached = true;
+                showLoading(false);
+                applyQuery();
+                return;
+            }
+            getMessagesController().putUsers(res.users, false);
+            getMessagesController().putChats(res.chats, false);
+            final long me = getUserConfig().getClientUserId();
+            TLRPC.Message last = null;
+            for (TLRPC.Message message : res.messages) {
+                last = message;
+                final long friend = message.peer_id == null ? 0 : message.peer_id.user_id;
+                if (message.out || friend == 0 || friend == me) {
+                    continue;
+                }
+                final TLRPC.User user = getMessagesController().getUser(friend);
+                if (user == null || user.bot || UserObject.isService(friend)) {
+                    continue;
+                }
+                final MessageObject messageObject = new MessageObject(currentAccount, message, false, true);
+                if (!messageObject.isMusic() || messageObject.getDocument() != null && !friendsDocuments.add(messageObject.getDocument().id)) {
+                    continue;
+                }
+                final Entry entry = new Entry();
+                entry.messageObject = messageObject;
+                entry.title = messageObject.getMusicTitle();
+                entry.performer = messageObject.getMusicAuthor();
+                entry.fromId = friend;
+                entry.fromName = UserObject.getFirstName(user);
+                all.add(entry);
+            }
+            friendsPages++;
+            friendsSeen += res.messages.size();
+            if (last != null) {
+                friendsOffsetId = last.id;
+                friendsOffsetPeer = getMessagesController().getInputPeer(MessageObject.getPeerId(last.peer_id));
+            }
+            // Paged like Telegram's own media search: the next page starts after the last message, at its rate.
+            friendsRate = res.next_rate;
+            final int total = res instanceof TLRPC.TL_messages_messagesSlice ? Math.max(res.count, friendsSeen) : friendsSeen;
+            endReached = res.messages.isEmpty() || last == null || friendsSeen >= total;
+            showLoading(false);
+            applyQuery();
+            if (!endReached && friendsPages < FRIENDS_AUTO_PAGES) {
+                loadFriends();
+            }
+        });
     }
 
     private void showLoading(boolean show) {
@@ -466,14 +571,15 @@ public class MusicPickSongsActivity extends BaseFragment {
         if (tokens.isEmpty()) {
             shown.addAll(all);
         } else {
-            shown.addAll(MusicSearch.rank(all, tokens, (e, t) -> MusicSearch.titleScore(e.title, e.performer, t), Integer.MAX_VALUE));
+            // Songs from friends are also found by the friend's name.
+            shown.addAll(MusicSearch.rank(all, tokens, (e, t) -> MusicSearch.titleScore(e.title, e.fromName == null ? e.performer : (e.performer == null ? e.fromName : e.performer + " " + e.fromName), t), Integer.MAX_VALUE));
         }
         if (adapter != null) {
             adapter.notifyDataSetChanged();
         }
         if (emptyView != null) {
             if (shown.isEmpty() && !loading) {
-                emptyView.setText(query != null ? LocaleController.formatString(R.string.MusicTabNoResults, query.trim()) : getString(source == SOURCE_PHONE ? R.string.MusicTabNoPhoneSongs : R.string.MusicTabNoSongsInChat));
+                emptyView.setText(query != null ? LocaleController.formatString(R.string.MusicTabNoResults, query.trim()) : getString(source == SOURCE_PHONE ? R.string.MusicTabNoPhoneSongs : source == SOURCE_FRIENDS ? R.string.MusicTabNoFriendSongs : R.string.MusicTabNoSongsInChat));
                 emptyView.setVisibility(View.VISIBLE);
             } else {
                 emptyView.setVisibility(View.GONE);
@@ -551,6 +657,8 @@ public class MusicPickSongsActivity extends BaseFragment {
             tracks.addAll(imported.tracks);
             final int count = library.addToPlaylist(playlist, tracks, MusicLibrary.ME);
             text = LocaleController.formatString(R.string.MusicTabAddedToPlaylist, playlist.title, LocaleController.formatPluralString("MusicTabSongsCount", count));
+        } else if (source == SOURCE_FRIENDS) {
+            text = LocaleController.formatString(R.string.MusicTabAddedFromFriends, LocaleController.formatPluralString("MusicTabSongsCount", imported.added.size()));
         } else {
             text = LocaleController.formatString(R.string.MusicTabAddedToMusic, LocaleController.formatPluralString("MusicTabSongsCount", imported.added.size()), sourceTitle());
         }
@@ -597,8 +705,12 @@ public class MusicPickSongsActivity extends BaseFragment {
             }
             final boolean already = isAlready(entry);
             final String cleaned = MusicLibrary.cleanArtist(entry.performer);
-            final String artist = cleaned == null ? getString(R.string.AudioUnknownArtist) : cleaned;
-            cell.set(track, entry.messageObject, already ? LocaleController.formatString(R.string.MusicTabArtistInMusic, artist) : artist, 0, position < shown.size() - 1);
+            String line = cleaned == null ? getString(R.string.AudioUnknownArtist) : cleaned;
+            if (entry.fromId != 0 && entry.fromName != null) {
+                // Who sent it, with their photo before the line.
+                line = LocaleController.formatString(R.string.MusicTabFromFriendLine, line, entry.fromName);
+            }
+            cell.set(track, entry.messageObject, already ? LocaleController.formatString(R.string.MusicTabArtistInMusic, line) : line, entry.fromId, position < shown.size() - 1);
             cell.setChecked(selected.contains(entry), false);
             cell.setAlpha(already ? 0.5f : 1f);
         }

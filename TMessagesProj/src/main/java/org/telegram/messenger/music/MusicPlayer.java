@@ -71,6 +71,13 @@ public class MusicPlayer implements NotificationCenter.NotificationCenterDelegat
     private static final long DRIFT_CHECK_MS = 3000;
     /** How long player events count as the result of a control the user just used, or of following the session. */
     private static final long EVENT_WINDOW_MS = 2500;
+    /** A song that was this close to its end when the next one began ended by itself, in seconds. */
+    private static final double SONG_END_SECONDS = 3.0;
+    /**
+     * How far before the end of a song the session's clock may still be while a phone already plays the next one, in
+     * seconds: song lengths in tags are often off by a few seconds from the real files.
+     */
+    private static final double SONG_CHANGE_SECONDS = 8.0;
 
     public final int currentAccount;
     private final MusicLibrary library;
@@ -83,6 +90,10 @@ public class MusicPlayer implements NotificationCenter.NotificationCenterDelegat
     private long syncingUntil;
     private long userActionUntil;
     private long lastDriftCheck;
+    /** The song playing at the last progress update, and how far into it, to tell a song that ended by itself. */
+    private String progressKey;
+    private double progressPosition;
+    private double progressDuration;
 
     private MusicPlayer(int account) {
         currentAccount = account;
@@ -134,6 +145,12 @@ public class MusicPlayer implements NotificationCenter.NotificationCenterDelegat
     @Override
     public void didReceivedNotification(int id, int account, Object... args) {
         if (id == NotificationCenter.messagePlayingProgressDidChanged) {
+            final MusicLibrary.Track track = currentTrack();
+            if (track != null) {
+                progressKey = track.key;
+                progressPosition = position();
+                progressDuration = duration();
+            }
             checkDrift();
             for (Listener listener : new ArrayList<>(listeners)) {
                 listener.onMusicPlayerProgress();
@@ -155,10 +172,17 @@ public class MusicPlayer implements NotificationCenter.NotificationCenterDelegat
         } else if (p != null && (id == NotificationCenter.messagePlayingDidStart || id == NotificationCenter.messagePlayingPlayStateChanged || id == NotificationCenter.messagePlayingDidSeek)) {
             final boolean user = userActing();
             if (user || !syncing()) {
-                maybePublish(p, user);
+                maybePublish(p, user, !user && id == NotificationCenter.messagePlayingDidStart && songEndedByItself());
             }
         }
         notifyListeners();
+    }
+
+    /** The song before the one playing now reached its end: playback moved on by itself, not by a control. */
+    private boolean songEndedByItself() {
+        final MusicLibrary.Track now = currentTrack();
+        return now != null && progressKey != null && !progressKey.equals(now.key) && progressDuration > 0
+            && progressPosition >= progressDuration - SONG_END_SECONDS;
     }
 
     private void notifyListeners() {
@@ -474,8 +498,10 @@ public class MusicPlayer implements NotificationCenter.NotificationCenterDelegat
     /**
      * Sends this phone's state to the session when the user changed it here: with a control just used, or by playing
      * something that differs from the session. The one who controlled last keeps the session up to date as songs end.
+     * A song that ends by itself on a phone that follows changes nothing: the session moves on by itself, and following
+     * it keeps that phone from taking over (it would, at about every song change, since song ends differ by a moment).
      */
-    private void maybePublish(MusicLibrary.Playlist p, boolean force) {
+    private void maybePublish(MusicLibrary.Playlist p, boolean force, boolean endedByItself) {
         final MusicSync.Clock mine = sessionClock(p, null);
         if (mine == null) {
             return;
@@ -483,6 +509,9 @@ public class MusicPlayer implements NotificationCenter.NotificationCenterDelegat
         final MusicCloud.Session s = cloud.activeSession(p);
         if (force || s == null || library.isMe(s.hostId)) {
             cloud.publish(p, mine);
+            return;
+        }
+        if (endedByItself) {
             return;
         }
         final MusicSync.Position target = MusicSync.positionAt(s.clock, cloud.now(), library.syncOrder(p));
@@ -515,9 +544,17 @@ public class MusicPlayer implements NotificationCenter.NotificationCenterDelegat
 
     /** Moves playback to the session's song and point; small drift is left alone. */
     private void syncTo(MusicLibrary.Playlist p, MusicCloud.Session s, boolean force) {
-        final MusicSync.Position target = MusicSync.positionAt(s.clock, cloud.now(), library.syncOrder(p));
+        final List<MusicSync.Entry> order = library.syncOrder(p);
+        final MusicSync.Position target = MusicSync.positionAt(s.clock, cloud.now(), order);
         if (target == null) {
             return;
+        }
+        if (!force && isPlayingContext(playlistContext(p.id))) {
+            final MusicLibrary.Item mineItem = currentItem(p);
+            if (mineItem != null && MusicSync.isJustAhead(order, target, mineItem.id, SONG_CHANGE_SECONDS)) {
+                // The song here ended a moment before the session's: it catches up in a second, no need to go back.
+                return;
+            }
         }
         final MusicLibrary.Item item = p.findItem(target.key);
         final MusicLibrary.Track track = item == null ? null : library.getTrack(item.trackKey);

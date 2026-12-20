@@ -15,7 +15,7 @@ index 1bbc8b8..8db5fee 100644
              buildConfigField "int", "VERSION_NUM", "0"
          }
 diff --git a/TMessagesProj/src/main/java/org/telegram/messenger/MediaController.java b/TMessagesProj/src/main/java/org/telegram/messenger/MediaController.java
-index e7805d3..d7f8239 100644
+index e7805d3..85b2bf9 100644
 --- a/TMessagesProj/src/main/java/org/telegram/messenger/MediaController.java
 +++ b/TMessagesProj/src/main/java/org/telegram/messenger/MediaController.java
 @@ -1199,6 +1199,8 @@ public class MediaController implements AudioManager.OnAudioFocusChangeListener,
@@ -45,7 +45,7 @@ index e7805d3..d7f8239 100644
          if (currentSavedMusicList != null) {
              currentSavedMusicList.load();
              return;
-@@ -2939,6 +2945,67 @@ public class MediaController implements AudioManager.OnAudioFocusChangeListener,
+@@ -2939,6 +2945,65 @@ public class MediaController implements AudioManager.OnAudioFocusChangeListener,
          return playMessage(current);
      }
  
@@ -69,10 +69,9 @@ index e7805d3..d7f8239 100644
 +        playlistInOrder = true;
 +        forceLoopCurrentPlaylist = true;
 +        playlist.addAll(ordered);
++        // Always in the playlist's own order, whatever the shuffle and order settings of the app's player: in Listening
++        // Together every phone must pick the same next song.
 +        currentPlaylistNum = index;
-+        if (SharedConfig.shuffleMusic) {
-+            buildShuffledPlayList();
-+        }
 +        return playMessage(current);
 +    }
 +
@@ -97,12 +96,11 @@ index e7805d3..d7f8239 100644
 +        playlist.clear();
 +        playlist.addAll(ordered);
 +        if (index >= 0) {
++            // The song playing keeps its own object in the list, so lookups by object still find it.
++            playlist.set(index, playingMessageObject);
 +            currentPlaylistNum = index;
 +        } else {
 +            currentPlaylistNum = Math.max(0, Math.min(currentPlaylistNum, playlist.size() - 1));
-+        }
-+        if (SharedConfig.shuffleMusic) {
-+            buildShuffledPlayList();
 +        }
 +    }
 +
@@ -113,24 +111,72 @@ index e7805d3..d7f8239 100644
      private void sortPlaylist() {
          Collections.sort(playlist, (o1, o2) -> {
              int mid1 = o1.getId();
-@@ -3075,9 +3142,9 @@ public class MediaController implements AudioManager.OnAudioFocusChangeListener,
+@@ -2991,7 +3056,7 @@ public class MediaController implements AudioManager.OnAudioFocusChangeListener,
+     }
+ 
+     private void playNextMessageWithoutOrder(boolean byStop) {
+-        ArrayList<MessageObject> currentPlayList = SharedConfig.shuffleMusic ? shuffledPlaylist : playlist;
++        ArrayList<MessageObject> currentPlayList = SharedConfig.shuffleMusic && !playlistInOrder ? shuffledPlaylist : playlist;
+ 
+         if (byStop && (SharedConfig.repeatMode == 2 || SharedConfig.repeatMode == 1 && currentPlayList.size() == 1) && !forceLoopCurrentPlaylist) {
+             cleanupPlayer(false, false);
+@@ -3057,7 +3122,7 @@ public class MediaController implements AudioManager.OnAudioFocusChangeListener,
+     }
+ 
+     public void playPreviousMessage() {
+-        ArrayList<MessageObject> currentPlayList = SharedConfig.shuffleMusic ? shuffledPlaylist : playlist;
++        ArrayList<MessageObject> currentPlayList = SharedConfig.shuffleMusic && !playlistInOrder ? shuffledPlaylist : playlist;
+         if (currentPlayList.isEmpty() || currentPlaylistNum < 0 || currentPlaylistNum >= currentPlayList.size()) {
+             return;
+         }
+@@ -3075,8 +3140,12 @@ public class MediaController implements AudioManager.OnAudioFocusChangeListener,
          playMessage(currentPlayList.get(currentPlaylistNum));
      }
      
 -    // saved music lists are stored top to bottom, while chat playlists are stored oldest first
 +    // saved music lists and Music tab playlists are stored top to bottom, while chat playlists are stored oldest first
      private boolean isPlaylistOrderReversed() {
--        return currentSavedMusicList != null ? !SharedConfig.playOrderReversed : SharedConfig.playOrderReversed;
-+        return currentSavedMusicList != null || playlistInOrder ? !SharedConfig.playOrderReversed : SharedConfig.playOrderReversed;
++        if (playlistInOrder) {
++            // Music tab playlists always go top to bottom, like the list shows them, whatever the order setting.
++            return true;
++        }
+         return currentSavedMusicList != null ? !SharedConfig.playOrderReversed : SharedConfig.playOrderReversed;
      }
  
-     private boolean traversePlaylist(ArrayList<MessageObject> playlist, int direction) {
+@@ -3144,7 +3213,7 @@ public class MediaController implements AudioManager.OnAudioFocusChangeListener,
+         if (!DownloadController.getInstance(currentAccount).canDownloadNextTrack()) {
+             return;
+         }
+-        ArrayList<MessageObject> currentPlayList = SharedConfig.shuffleMusic ? shuffledPlaylist : playlist;
++        ArrayList<MessageObject> currentPlayList = SharedConfig.shuffleMusic && !playlistInOrder ? shuffledPlaylist : playlist;
+         if (currentPlayList == null || currentPlayList.size() < 2) {
+             return;
+         }
+@@ -4309,7 +4378,8 @@ public class MediaController implements AudioManager.OnAudioFocusChangeListener,
+     public void setPlaybackOrderType(int type) {
+         boolean oldShuffle = SharedConfig.shuffleMusic;
+         SharedConfig.setPlaybackOrderType(type);
+-        if (oldShuffle != SharedConfig.shuffleMusic) {
++        // A Music tab playlist keeps its own order: the shuffle setting applies again with the next chat playlist.
++        if (oldShuffle != SharedConfig.shuffleMusic && !playlistInOrder) {
+             if (SharedConfig.shuffleMusic) {
+                 buildShuffledPlayList();
+             } else {
+@@ -7205,7 +7275,7 @@ public class MediaController implements AudioManager.OnAudioFocusChangeListener,
+         savedMusicPlaylistState = null;
+ 
+ 
+-        final ArrayList<MessageObject> currentPlayList = SharedConfig.shuffleMusic ? shuffledPlaylist : playlist;
++        final ArrayList<MessageObject> currentPlayList = SharedConfig.shuffleMusic && !playlistInOrder ? shuffledPlaylist : playlist;
+         if (currentPlayList == null) {
+             return false;
+         }
 diff --git a/TMessagesProj/src/main/java/org/telegram/messenger/music/MusicCloud.java b/TMessagesProj/src/main/java/org/telegram/messenger/music/MusicCloud.java
 new file mode 100644
-index 0000000..7b9b1ed
+index 0000000..046110f
 --- /dev/null
 +++ b/TMessagesProj/src/main/java/org/telegram/messenger/music/MusicCloud.java
-@@ -0,0 +1,1685 @@
+@@ -0,0 +1,1781 @@
 +/*
 + * Music tab concept for Telegram for Android.
 + * It is licensed under GNU GPL v. 2 or later, like the rest of the app.
@@ -198,9 +244,17 @@ index 0000000..7b9b1ed
 +    public static final String PRESENCE = "🔥";
 +    /** Reactions for the song playing: all among Telegram's standard reactions. */
 +    public static final String[] SONG_REACTIONS = {"🔥", "❤", "🎉", "😍", "👏", "🤩"};
++    /**
++     * This app's Listening Together behaviour, sent with each session message as {@code b}. Messages without it come from
++     * builds before December 20, 2026. Phones on different builds can pick songs differently, so the app tells the user
++     * who should update.
++     */
++    public static final int APP_BUILD = 3;
 +
 +    /** A session message nobody edited for this long is over: its host left without ending it. */
 +    private static final int STALE_SECONDS = 12 * 60;
++    /** How long the last clock someone set still says what a session plays, if the others are still in it. */
++    static final int STATE_SECONDS = 6 * 60 * 60;
 +    private static final long HEARTBEAT_MS = 4 * 60 * 1000L;
 +    private static final long REFRESH_MS = 45 * 1000L;
 +    private static final long DISCOVER_MS = 2 * 60 * 1000L;
@@ -248,6 +302,8 @@ index 0000000..7b9b1ed
 +        public long positionMs;
 +        public boolean playing;
 +        public boolean ended;
++        /** The sender's {@link #APP_BUILD}; 0 for builds before it was sent. */
++        public int build;
 +        public TLRPC.Message message;
 +
 +        int lastActive() {
@@ -307,6 +363,7 @@ index 0000000..7b9b1ed
 +        }
 +        final Control c = new Control();
 +        c.t = parseLong(q.get("t"));
++        c.build = (int) Math.max(0, Math.min(Integer.MAX_VALUE, parseLong(q.get("b"))));
 +        switch (a) {
 +            case "card":
 +                c.kind = Control.CARD;
@@ -443,6 +500,10 @@ index 0000000..7b9b1ed
 +    private MusicSync.Clock lastPublished;
 +    private long lastPublish;
 +    private int beats;
++    /** Session messages Telegram did not take in a row, and until when it asked to wait before the next one. */
++    private int publishFailures;
++    private long waitUntil;
++    private static final int MAX_PUBLISH_RETRIES = 5;
 +
 +    private MusicCloud(int account) {
 +        currentAccount = account;
@@ -733,6 +794,8 @@ index 0000000..7b9b1ed
 +        req.from_peer = mc().getInputPeer(run.get(0).dialogId);
 +        req.to_peer = peer(p.chatId);
 +        req.silent = true;
++        // A song a friend sent in a private chat goes to the group without their name on it: that chat stays private.
++        req.drop_author = run.get(0).dialogId > 0 && run.get(0).dialogId != me();
 +        for (MusicLibrary.Track track : run) {
 +            req.id.add(track.messageId);
 +            req.random_id.add(Utilities.random.nextLong());
@@ -841,7 +904,7 @@ index 0000000..7b9b1ed
 +                }
 +            }
 +            final String text = "↕️ " + getString(R.string.MusicTabOrderText) + " " + HASHTAG;
-+            final String query = "v=1&a=order&c=" + p.chatId + "&t=" + p.orderT + "&o=" + encodeIds(ids);
++            final String query = "v=1&a=order&c=" + p.chatId + "&t=" + p.orderT + "&o=" + encodeIds(ids) + "&b=" + APP_BUILD;
 +            upsertControl(p.chatId, p.myOrderMsgId, text, 0, 2, query, null, true, message -> {
 +                if (message != null && message.id != p.myOrderMsgId) {
 +                    p.myOrderMsgId = message.id;
@@ -896,6 +959,25 @@ index 0000000..7b9b1ed
 +    }
 +
 +    /**
++     * What a session plays: the newest clock anyone set, even if its author's phone has gone quiet since (it projects
++     * forward the same way on every phone). Staleness only decides who is still listening. Were stale clocks dropped
++     * here, each phone would fall back to a different older one, its own always included, and two phones could both
++     * play on as if in control, at different points of the same song.
++     */
++    static Control newestState(Collection<Control> lives, int nowSec, long me, boolean joined) {
++        Control state = null;
++        for (Control c : lives) {
++            if (c.song == 0 || c.fromId == me && !joined || nowSec - c.lastActive() > STATE_SECONDS) {
++                continue;
++            }
++            if (state == null || c.t > state.t) {
++                state = c;
++            }
++        }
++        return state;
++    }
++
++    /**
 +     * The playlist's session, or null when nobody listens together. Anyone in it can play, pause, seek or skip: the
 +     * newest control message (by the clock it carries) says what plays, so everyone follows whoever pressed last. The
 +     * listeners are the members whose control messages are still on, and those who reacted to one with
@@ -909,14 +991,11 @@ index 0000000..7b9b1ed
 +        final int nowSec = cm().getCurrentTime();
 +        final boolean joined = sessionChatId == p.chatId;
 +        final long me = me();
-+        Control state = null;
++        final Control state = newestState(rt.lives.values(), nowSec, me, joined);
 +        final ArrayList<Long> present = new ArrayList<>();
 +        for (Control c : rt.lives.values()) {
 +            if (!isFresh(p, c, nowSec)) {
 +                continue;
-+            }
-+            if (c.song != 0 && (state == null || c.t > state.t)) {
-+                state = c;
 +            }
 +            if (!c.ended && !present.contains(c.fromId)) {
 +                present.add(c.fromId);
@@ -951,6 +1030,36 @@ index 0000000..7b9b1ed
 +        return s;
 +    }
 +
++    /** Members whose recent session message came from an older build of the app than this one. */
++    public ArrayList<Long> olderAppMembers(MusicLibrary.Playlist p) {
++        final ArrayList<Long> ids = new ArrayList<>();
++        if (p == null || !p.isShared()) {
++            return ids;
++        }
++        final int nowSec = cm().getCurrentTime();
++        final long me = me();
++        for (Control c : runtime(p.chatId).lives.values()) {
++            if (c.fromId != me && c.build < APP_BUILD && isFresh(p, c, nowSec) && !ids.contains(c.fromId)) {
++                ids.add(c.fromId);
++            }
++        }
++        return ids;
++    }
++
++    /** Whether a recent session message came from a newer build of the app than this one. */
++    public boolean newerAppSeen(MusicLibrary.Playlist p) {
++        if (p == null || !p.isShared()) {
++            return false;
++        }
++        final int nowSec = cm().getCurrentTime();
++        for (Control c : runtime(p.chatId).lives.values()) {
++            if (c.build > APP_BUILD && isFresh(p, c, nowSec)) {
++                return true;
++            }
++        }
++        return false;
++    }
++
 +    /** Whether anyone in the session still has a session message on (not only reactions). */
 +    public boolean hasLiveAuthor(MusicLibrary.Playlist p) {
 +        if (p == null || !p.isShared()) {
@@ -976,6 +1085,7 @@ index 0000000..7b9b1ed
 +        sessionChatId = p.chatId;
 +        p.together = true;
 +        lastPublished = null;
++        publishFailures = 0;
 +        keepPresence(p);
 +        scheduleHeartbeat();
 +        notifySession(p);
@@ -1020,7 +1130,7 @@ index 0000000..7b9b1ed
 +        rt.lives.put(me(), local);
 +        notifySession(p);
 +        AndroidUtilities.cancelRunOnUIThread(publishRunnable);
-+        final long wait = Math.max(0, 1200 - (SystemClock.elapsedRealtime() - lastPublish));
++        final long wait = Math.max(Math.max(0, 1200 - (SystemClock.elapsedRealtime() - lastPublish)), waitUntil - SystemClock.elapsedRealtime());
 +        AndroidUtilities.runOnUIThread(publishRunnable, Math.max(250, wait));
 +    }
 +
@@ -1056,6 +1166,7 @@ index 0000000..7b9b1ed
 +    private Control liveControl(MusicLibrary.Playlist p, MusicSync.Clock clock, boolean ended) {
 +        final Control c = new Control();
 +        c.kind = Control.LIVE;
++        c.build = APP_BUILD;
 +        c.chatId = p.chatId;
 +        c.fromId = me();
 +        c.messageId = p.myLiveMsgId;
@@ -1082,13 +1193,30 @@ index 0000000..7b9b1ed
 +        final String songName = track == null ? "" : (artist == null ? track.title : track.title + " — " + artist);
 +        final String text = ended ? lead + " " + HASHTAG : lead + ": " + songName + " " + HASHTAG;
 +        final String query = "v=1&a=live&c=" + p.chatId + "&t=" + clock.at + "&m=" + song + "&p=" + (long) (clock.position * 1000)
-+            + "&s=" + (clock.playing ? 1 : 0) + (ended ? "&x=1" : "") + (beat > 0 ? "&h=" + beat : "");
++            + "&s=" + (clock.playing ? 1 : 0) + (ended ? "&x=1" : "") + (beat > 0 ? "&h=" + beat : "") + "&b=" + APP_BUILD;
 +        final int messageId = p.myLiveMsgId;
 +        // Starting a session tells the group; taking over or keeping it going stays quiet.
 +        final Session s = activeSession(p);
 +        final boolean silent = messageId != 0 || ended || s != null && s.listeners.size() > 1;
 +        upsertControl(p.chatId, messageId, text, 0, lead.length(), query, null, silent, message -> {
-+            if (!ended && message != null && message.id != p.myLiveMsgId && sessionChatId == p.chatId) {
++            if (ended) {
++                return;
++            }
++            if (message == null) {
++                // Telegram did not take it (too many edits at once, slow mode, no network). This phone already goes by
++                // its new state, so the others must get it too: send the newest state again shortly.
++                if (sessionChatId == p.chatId && publishFailures < MAX_PUBLISH_RETRIES) {
++                    publishFailures++;
++                    if (pendingClock == null) {
++                        pendingClock = clock;
++                    }
++                    AndroidUtilities.cancelRunOnUIThread(publishRunnable);
++                    AndroidUtilities.runOnUIThread(publishRunnable, Math.max(3000L * publishFailures, waitUntil - SystemClock.elapsedRealtime()));
++                }
++                return;
++            }
++            publishFailures = 0;
++            if (message.id != p.myLiveMsgId && sessionChatId == p.chatId) {
 +                p.myLiveMsgId = message.id;
 +                library.saveSoon();
 +            }
@@ -1128,7 +1256,7 @@ index 0000000..7b9b1ed
 +            sendLive(p, last, true, 0);
 +        } else {
 +            final String lead = "🎧 " + getString(R.string.MusicTabLiveEnded);
-+            editControl(p.chatId, id, lead + " " + HASHTAG, 0, lead.length(), "v=1&a=live&c=" + p.chatId + "&t=0&x=1", null, null);
++            editControl(p.chatId, id, lead + " " + HASHTAG, 0, lead.length(), "v=1&a=live&c=" + p.chatId + "&t=0&x=1&b=" + APP_BUILD, null, null);
 +        }
 +        p.myLiveMsgId = 0;
 +        lastPublished = null;
@@ -1213,11 +1341,24 @@ index 0000000..7b9b1ed
 +                }
 +            } else if (err != null) {
 +                FileLog.e("music: control message failed " + err.text);
++                noteWait(err);
 +            }
 +            if (done != null) {
 +                done.run(message);
 +            }
 +        }));
++    }
++
++    /** Remembers how long Telegram asked to wait (a flood wait or slow mode), so the next session message waits too. */
++    private void noteWait(TLRPC.TL_error err) {
++        if (err == null || err.text == null) {
++            return;
++        }
++        final int underscore = err.text.lastIndexOf('_');
++        if ((err.text.startsWith("FLOOD_WAIT") || err.text.startsWith("SLOWMODE_WAIT") || err.text.startsWith("FLOOD_PREMIUM_WAIT")) && underscore > 0) {
++            final long seconds = Math.min(300, Math.max(1, parseLong(err.text.substring(underscore + 1))));
++            waitUntil = Math.max(waitUntil, SystemClock.elapsedRealtime() + seconds * 1000L);
++        }
 +    }
 +
 +    private void editControl(long chatId, int messageId, String text, int linkOffset, int linkLength, String query, TLRPC.MessageEntity extra, Utilities.Callback<TLRPC.TL_error> done) {
@@ -1236,6 +1377,7 @@ index 0000000..7b9b1ed
 +                mc().processUpdates((TLRPC.Updates) res, false);
 +            } else if (err != null && !"MESSAGE_NOT_MODIFIED".equals(err.text)) {
 +                FileLog.e("music: edit failed " + err.text);
++                noteWait(err);
 +            }
 +            if (done != null) {
 +                done.run(res instanceof TLRPC.Updates || err != null && "MESSAGE_NOT_MODIFIED".equals(err.text) ? null : err);
@@ -3401,10 +3543,10 @@ index 0000000..db94a82
 +}
 diff --git a/TMessagesProj/src/main/java/org/telegram/messenger/music/MusicPlayer.java b/TMessagesProj/src/main/java/org/telegram/messenger/music/MusicPlayer.java
 new file mode 100644
-index 0000000..7dc10f8
+index 0000000..fefc93c
 --- /dev/null
 +++ b/TMessagesProj/src/main/java/org/telegram/messenger/music/MusicPlayer.java
-@@ -0,0 +1,569 @@
+@@ -0,0 +1,606 @@
 +/*
 + * Music tab concept for Telegram for Android.
 + * It is licensed under GNU GPL v. 2 or later, like the rest of the app.
@@ -3478,6 +3620,13 @@ index 0000000..7dc10f8
 +    private static final long DRIFT_CHECK_MS = 3000;
 +    /** How long player events count as the result of a control the user just used, or of following the session. */
 +    private static final long EVENT_WINDOW_MS = 2500;
++    /** A song that was this close to its end when the next one began ended by itself, in seconds. */
++    private static final double SONG_END_SECONDS = 3.0;
++    /**
++     * How far before the end of a song the session's clock may still be while a phone already plays the next one, in
++     * seconds: song lengths in tags are often off by a few seconds from the real files.
++     */
++    private static final double SONG_CHANGE_SECONDS = 8.0;
 +
 +    public final int currentAccount;
 +    private final MusicLibrary library;
@@ -3490,6 +3639,10 @@ index 0000000..7dc10f8
 +    private long syncingUntil;
 +    private long userActionUntil;
 +    private long lastDriftCheck;
++    /** The song playing at the last progress update, and how far into it, to tell a song that ended by itself. */
++    private String progressKey;
++    private double progressPosition;
++    private double progressDuration;
 +
 +    private MusicPlayer(int account) {
 +        currentAccount = account;
@@ -3541,6 +3694,12 @@ index 0000000..7dc10f8
 +    @Override
 +    public void didReceivedNotification(int id, int account, Object... args) {
 +        if (id == NotificationCenter.messagePlayingProgressDidChanged) {
++            final MusicLibrary.Track track = currentTrack();
++            if (track != null) {
++                progressKey = track.key;
++                progressPosition = position();
++                progressDuration = duration();
++            }
 +            checkDrift();
 +            for (Listener listener : new ArrayList<>(listeners)) {
 +                listener.onMusicPlayerProgress();
@@ -3562,10 +3721,17 @@ index 0000000..7dc10f8
 +        } else if (p != null && (id == NotificationCenter.messagePlayingDidStart || id == NotificationCenter.messagePlayingPlayStateChanged || id == NotificationCenter.messagePlayingDidSeek)) {
 +            final boolean user = userActing();
 +            if (user || !syncing()) {
-+                maybePublish(p, user);
++                maybePublish(p, user, !user && id == NotificationCenter.messagePlayingDidStart && songEndedByItself());
 +            }
 +        }
 +        notifyListeners();
++    }
++
++    /** The song before the one playing now reached its end: playback moved on by itself, not by a control. */
++    private boolean songEndedByItself() {
++        final MusicLibrary.Track now = currentTrack();
++        return now != null && progressKey != null && !progressKey.equals(now.key) && progressDuration > 0
++            && progressPosition >= progressDuration - SONG_END_SECONDS;
 +    }
 +
 +    private void notifyListeners() {
@@ -3881,8 +4047,10 @@ index 0000000..7dc10f8
 +    /**
 +     * Sends this phone's state to the session when the user changed it here: with a control just used, or by playing
 +     * something that differs from the session. The one who controlled last keeps the session up to date as songs end.
++     * A song that ends by itself on a phone that follows changes nothing: the session moves on by itself, and following
++     * it keeps that phone from taking over (it would, at about every song change, since song ends differ by a moment).
 +     */
-+    private void maybePublish(MusicLibrary.Playlist p, boolean force) {
++    private void maybePublish(MusicLibrary.Playlist p, boolean force, boolean endedByItself) {
 +        final MusicSync.Clock mine = sessionClock(p, null);
 +        if (mine == null) {
 +            return;
@@ -3890,6 +4058,9 @@ index 0000000..7dc10f8
 +        final MusicCloud.Session s = cloud.activeSession(p);
 +        if (force || s == null || library.isMe(s.hostId)) {
 +            cloud.publish(p, mine);
++            return;
++        }
++        if (endedByItself) {
 +            return;
 +        }
 +        final MusicSync.Position target = MusicSync.positionAt(s.clock, cloud.now(), library.syncOrder(p));
@@ -3922,9 +4093,17 @@ index 0000000..7dc10f8
 +
 +    /** Moves playback to the session's song and point; small drift is left alone. */
 +    private void syncTo(MusicLibrary.Playlist p, MusicCloud.Session s, boolean force) {
-+        final MusicSync.Position target = MusicSync.positionAt(s.clock, cloud.now(), library.syncOrder(p));
++        final List<MusicSync.Entry> order = library.syncOrder(p);
++        final MusicSync.Position target = MusicSync.positionAt(s.clock, cloud.now(), order);
 +        if (target == null) {
 +            return;
++        }
++        if (!force && isPlayingContext(playlistContext(p.id))) {
++            final MusicLibrary.Item mineItem = currentItem(p);
++            if (mineItem != null && MusicSync.isJustAhead(order, target, mineItem.id, SONG_CHANGE_SECONDS)) {
++                // The song here ended a moment before the session's: it catches up in a second, no need to go back.
++                return;
++            }
 +        }
 +        final MusicLibrary.Item item = p.findItem(target.key);
 +        final MusicLibrary.Track track = item == null ? null : library.getTrack(item.trackKey);
@@ -4227,10 +4406,10 @@ index 0000000..b18a5d0
 +}
 diff --git a/TMessagesProj/src/main/java/org/telegram/messenger/music/MusicSync.java b/TMessagesProj/src/main/java/org/telegram/messenger/music/MusicSync.java
 new file mode 100644
-index 0000000..f04e7d9
+index 0000000..843d968
 --- /dev/null
 +++ b/TMessagesProj/src/main/java/org/telegram/messenger/music/MusicSync.java
-@@ -0,0 +1,178 @@
+@@ -0,0 +1,193 @@
 +/*
 + * Music tab concept for Telegram for Android.
 + * It is licensed under GNU GPL v. 2 or later, like the rest of the app.
@@ -4326,6 +4505,21 @@ index 0000000..f04e7d9
 +            i--;
 +        }
 +        return new Position(order.get(i).key, i, absolute - offsets[i]);
++    }
++
++    /**
++     * Whether a phone playing {@code currentKey} is only a moment ahead of the session: its song ended by itself and the
++     * next one began, while the session's clock is still in the last {@code toleranceSec} of that song. Song lengths in
++     * the tags are whole seconds and real files end a little earlier or later, so this happens at most song changes, on
++     * some phone. Such a phone waits for the session to catch up instead of jumping back.
++     */
++    public static boolean isJustAhead(List<Entry> order, Position target, String currentKey, double toleranceSec) {
++        if (order == null || target == null || currentKey == null || order.size() < 2 || target.index < 0 || target.index >= order.size()) {
++            return false;
++        }
++        final Entry playing = order.get(target.index);
++        final Entry next = order.get((target.index + 1) % order.size());
++        return next.key.equals(currentKey) && !playing.key.equals(currentKey) && playing.duration - target.position <= toleranceSec;
 +    }
 +
 +    public static final int ACTION_NONE = 0;
@@ -6023,10 +6217,10 @@ index 0000000..e67bf07
 +}
 diff --git a/TMessagesProj/src/main/java/org/telegram/ui/Music/MusicAddSheet.java b/TMessagesProj/src/main/java/org/telegram/ui/Music/MusicAddSheet.java
 new file mode 100644
-index 0000000..2b65edb
+index 0000000..33c6cd4
 --- /dev/null
 +++ b/TMessagesProj/src/main/java/org/telegram/ui/Music/MusicAddSheet.java
-@@ -0,0 +1,89 @@
+@@ -0,0 +1,94 @@
 +/*
 + * Music tab concept for Telegram for Android.
 + * It is licensed under GNU GPL v. 2 or later, like the rest of the app.
@@ -6049,8 +6243,8 @@ index 0000000..2b65edb
 +import java.util.ArrayList;
 +
 +/**
-+ * Add music: from chats and channels, Saved Messages or files on the phone; inside a playlist also from Music itself.
-+ * Every source ends in the same library, and songs already there are skipped.
++ * Add music: from chats and channels, songs friends shared, Saved Messages or files on the phone; inside a playlist also
++ * from Music itself. Every source ends in the same library, and songs already there are skipped.
 + */
 +final class MusicAddSheet {
 +
@@ -6074,6 +6268,11 @@ index 0000000..2b65edb
 +        items.add(getString(R.string.MusicTabFromChats));
 +        icons.add(R.drawable.msg_channel);
 +        actions.add(() -> openChatPicker(fragment, playlistId));
++
++        // Everything friends sent in private chats in one list, without opening each chat.
++        items.add(getString(R.string.MusicTabFromFriends));
++        icons.add(R.drawable.msg_contacts);
++        actions.add(() -> fragment.presentFragment(MusicPickSongsActivity.forFriends(playlistId)));
 +
 +        items.add(getString(R.string.SavedMessages));
 +        icons.add(R.drawable.msg_saved);
@@ -7685,10 +7884,10 @@ index 0000000..b93fad4
 +}
 diff --git a/TMessagesProj/src/main/java/org/telegram/ui/Music/MusicPickSongsActivity.java b/TMessagesProj/src/main/java/org/telegram/ui/Music/MusicPickSongsActivity.java
 new file mode 100644
-index 0000000..8f39640
+index 0000000..2153f67
 --- /dev/null
 +++ b/TMessagesProj/src/main/java/org/telegram/ui/Music/MusicPickSongsActivity.java
-@@ -0,0 +1,606 @@
+@@ -0,0 +1,718 @@
 +/*
 + * Music tab concept for Telegram for Android.
 + * It is licensed under GNU GPL v. 2 or later, like the rest of the app.
@@ -7726,6 +7925,7 @@ index 0000000..8f39640
 +import org.telegram.messenger.MessageObject;
 +import org.telegram.messenger.R;
 +import org.telegram.messenger.UserConfig;
++import org.telegram.messenger.UserObject;
 +import org.telegram.messenger.Utilities;
 +import org.telegram.messenger.music.MusicLibrary;
 +import org.telegram.messenger.music.MusicPlayer;
@@ -7753,14 +7953,19 @@ index 0000000..8f39640
 +
 +/**
 + * Picks songs to add, from a chat's Music section (the existing {@code messages.search} with
-+ * {@code inputMessagesFilterMusic}), from Saved Messages, from files on the phone, or, for a playlist, from Music
-+ * itself. Songs already in Music are marked; adding them again changes nothing.
++ * {@code inputMessagesFilterMusic}), from Saved Messages, from what friends sent in private chats (the same filter in
++ * {@code messages.searchGlobal}, people's chats only), from files on the phone, or, for a playlist, from Music itself.
++ * Songs already in Music are marked; adding them again changes nothing.
 + */
 +public class MusicPickSongsActivity extends BaseFragment {
 +
 +    private static final int SOURCE_CHAT = 0;
 +    private static final int SOURCE_PHONE = 1;
 +    private static final int SOURCE_LIBRARY = 2;
++    private static final int SOURCE_FRIENDS = 3;
++
++    /** Pages of friends' songs read without scrolling, so search covers more than the first screen. */
++    private static final int FRIENDS_AUTO_PAGES = 5;
 +
 +    private static final int MENU_SEARCH = 1;
 +    private static final int MENU_SELECT_ALL = 2;
@@ -7787,12 +7992,23 @@ index 0000000..8f39640
 +        return new MusicPickSongsActivity(args);
 +    }
 +
++    /** Songs contacts and other people sent this user in private chats, newest first, each with who sent it. */
++    public static MusicPickSongsActivity forFriends(String playlistId) {
++        final Bundle args = new Bundle();
++        args.putInt("source", SOURCE_FRIENDS);
++        args.putString("playlist_id", playlistId);
++        return new MusicPickSongsActivity(args);
++    }
++
 +    /** One song in the list: a message from a chat or a file, wrapped as a playable message. */
 +    private static final class Entry {
 +        MessageObject messageObject;
 +        MusicLibrary.Track track;
 +        String title;
 +        String performer;
++        /** For songs from friends: who sent it, and their first name (shown, and found by search). */
++        long fromId;
++        String fromName;
 +    }
 +
 +    private int source;
@@ -7815,6 +8031,13 @@ index 0000000..8f39640
 +    private boolean endReached;
 +    private int requestId = -1;
 +    private int totalCount = -1;
++    /** Where the next page of friends' songs starts, as {@code messages.searchGlobal} pages. */
++    private int friendsRate;
++    private TLRPC.InputPeer friendsOffsetPeer;
++    private int friendsOffsetId;
++    private int friendsPages;
++    private int friendsSeen;
++    private final HashSet<Long> friendsDocuments = new HashSet<>();
 +
 +    public MusicPickSongsActivity(Bundle args) {
 +        super(args);
@@ -7858,6 +8081,9 @@ index 0000000..8f39640
 +        }
 +        if (source == SOURCE_LIBRARY) {
 +            return getString(R.string.MusicTabFromMusic);
++        }
++        if (source == SOURCE_FRIENDS) {
++            return getString(R.string.MusicTabFromFriends);
 +        }
 +        if (dialogId == UserConfig.getInstance(currentAccount).getClientUserId()) {
 +            return getString(R.string.SavedMessages);
@@ -7947,8 +8173,12 @@ index 0000000..8f39640
 +            @Override
 +            public void onScrolled(RecyclerView recyclerView, int dx, int dy) {
 +                final LinearLayoutManager lm = (LinearLayoutManager) listView.getLayoutManager();
-+                if (source == SOURCE_CHAT && !loading && !endReached && lm.findLastVisibleItemPosition() > shown.size() - 10) {
-+                    loadChat();
++                if (!loading && !endReached && lm.findLastVisibleItemPosition() > shown.size() - 10) {
++                    if (source == SOURCE_CHAT) {
++                        loadChat();
++                    } else if (source == SOURCE_FRIENDS) {
++                        loadFriends();
++                    }
 +                }
 +            }
 +        });
@@ -8000,11 +8230,85 @@ index 0000000..8f39640
 +    private void load() {
 +        if (source == SOURCE_CHAT) {
 +            loadChat();
++        } else if (source == SOURCE_FRIENDS) {
++            loadFriends();
 +        } else if (source == SOURCE_PHONE) {
 +            loadPhone();
 +        } else {
 +            loadLibrary();
 +        }
++    }
++
++    /**
++     * Songs friends sent this user in private chats: Telegram's global search for music in people's chats. Songs the
++     * user sent, Saved Messages, bots and Telegram's service notifications are left out, and a song sent several times
++     * shows once, newest first.
++     */
++    private void loadFriends() {
++        if (loading || endReached) {
++            return;
++        }
++        loading = true;
++        showLoading(true);
++        final TLRPC.TL_messages_searchGlobal req = new TLRPC.TL_messages_searchGlobal();
++        req.q = "";
++        req.filter = new TLRPC.TL_inputMessagesFilterMusic();
++        req.users_only = true;
++        req.limit = 100;
++        req.offset_rate = friendsRate;
++        req.offset_id = friendsOffsetId;
++        req.offset_peer = friendsOffsetPeer != null ? friendsOffsetPeer : new TLRPC.TL_inputPeerEmpty();
++        requestId = getConnectionsManager().sendRequestTyped(req, AndroidUtilities::runOnUIThread, (res, err) -> {
++            requestId = -1;
++            loading = false;
++            if (res == null) {
++                endReached = true;
++                showLoading(false);
++                applyQuery();
++                return;
++            }
++            getMessagesController().putUsers(res.users, false);
++            getMessagesController().putChats(res.chats, false);
++            final long me = getUserConfig().getClientUserId();
++            TLRPC.Message last = null;
++            for (TLRPC.Message message : res.messages) {
++                last = message;
++                final long friend = message.peer_id == null ? 0 : message.peer_id.user_id;
++                if (message.out || friend == 0 || friend == me) {
++                    continue;
++                }
++                final TLRPC.User user = getMessagesController().getUser(friend);
++                if (user == null || user.bot || UserObject.isService(friend)) {
++                    continue;
++                }
++                final MessageObject messageObject = new MessageObject(currentAccount, message, false, true);
++                if (!messageObject.isMusic() || messageObject.getDocument() != null && !friendsDocuments.add(messageObject.getDocument().id)) {
++                    continue;
++                }
++                final Entry entry = new Entry();
++                entry.messageObject = messageObject;
++                entry.title = messageObject.getMusicTitle();
++                entry.performer = messageObject.getMusicAuthor();
++                entry.fromId = friend;
++                entry.fromName = UserObject.getFirstName(user);
++                all.add(entry);
++            }
++            friendsPages++;
++            friendsSeen += res.messages.size();
++            if (last != null) {
++                friendsOffsetId = last.id;
++                friendsOffsetPeer = getMessagesController().getInputPeer(MessageObject.getPeerId(last.peer_id));
++            }
++            // Paged like Telegram's own media search: the next page starts after the last message, at its rate.
++            friendsRate = res.next_rate;
++            final int total = res instanceof TLRPC.TL_messages_messagesSlice ? Math.max(res.count, friendsSeen) : friendsSeen;
++            endReached = res.messages.isEmpty() || last == null || friendsSeen >= total;
++            showLoading(false);
++            applyQuery();
++            if (!endReached && friendsPages < FRIENDS_AUTO_PAGES) {
++                loadFriends();
++            }
++        });
 +    }
 +
 +    private void showLoading(boolean show) {
@@ -8157,14 +8461,15 @@ index 0000000..8f39640
 +        if (tokens.isEmpty()) {
 +            shown.addAll(all);
 +        } else {
-+            shown.addAll(MusicSearch.rank(all, tokens, (e, t) -> MusicSearch.titleScore(e.title, e.performer, t), Integer.MAX_VALUE));
++            // Songs from friends are also found by the friend's name.
++            shown.addAll(MusicSearch.rank(all, tokens, (e, t) -> MusicSearch.titleScore(e.title, e.fromName == null ? e.performer : (e.performer == null ? e.fromName : e.performer + " " + e.fromName), t), Integer.MAX_VALUE));
 +        }
 +        if (adapter != null) {
 +            adapter.notifyDataSetChanged();
 +        }
 +        if (emptyView != null) {
 +            if (shown.isEmpty() && !loading) {
-+                emptyView.setText(query != null ? LocaleController.formatString(R.string.MusicTabNoResults, query.trim()) : getString(source == SOURCE_PHONE ? R.string.MusicTabNoPhoneSongs : R.string.MusicTabNoSongsInChat));
++                emptyView.setText(query != null ? LocaleController.formatString(R.string.MusicTabNoResults, query.trim()) : getString(source == SOURCE_PHONE ? R.string.MusicTabNoPhoneSongs : source == SOURCE_FRIENDS ? R.string.MusicTabNoFriendSongs : R.string.MusicTabNoSongsInChat));
 +                emptyView.setVisibility(View.VISIBLE);
 +            } else {
 +                emptyView.setVisibility(View.GONE);
@@ -8242,6 +8547,8 @@ index 0000000..8f39640
 +            tracks.addAll(imported.tracks);
 +            final int count = library.addToPlaylist(playlist, tracks, MusicLibrary.ME);
 +            text = LocaleController.formatString(R.string.MusicTabAddedToPlaylist, playlist.title, LocaleController.formatPluralString("MusicTabSongsCount", count));
++        } else if (source == SOURCE_FRIENDS) {
++            text = LocaleController.formatString(R.string.MusicTabAddedFromFriends, LocaleController.formatPluralString("MusicTabSongsCount", imported.added.size()));
 +        } else {
 +            text = LocaleController.formatString(R.string.MusicTabAddedToMusic, LocaleController.formatPluralString("MusicTabSongsCount", imported.added.size()), sourceTitle());
 +        }
@@ -8288,8 +8595,12 @@ index 0000000..8f39640
 +            }
 +            final boolean already = isAlready(entry);
 +            final String cleaned = MusicLibrary.cleanArtist(entry.performer);
-+            final String artist = cleaned == null ? getString(R.string.AudioUnknownArtist) : cleaned;
-+            cell.set(track, entry.messageObject, already ? LocaleController.formatString(R.string.MusicTabArtistInMusic, artist) : artist, 0, position < shown.size() - 1);
++            String line = cleaned == null ? getString(R.string.AudioUnknownArtist) : cleaned;
++            if (entry.fromId != 0 && entry.fromName != null) {
++                // Who sent it, with their photo before the line.
++                line = LocaleController.formatString(R.string.MusicTabFromFriendLine, line, entry.fromName);
++            }
++            cell.set(track, entry.messageObject, already ? LocaleController.formatString(R.string.MusicTabArtistInMusic, line) : line, entry.fromId, position < shown.size() - 1);
 +            cell.setChecked(selected.contains(entry), false);
 +            cell.setAlpha(already ? 0.5f : 1f);
 +        }
@@ -8297,10 +8608,10 @@ index 0000000..8f39640
 +}
 diff --git a/TMessagesProj/src/main/java/org/telegram/ui/Music/MusicPlaylistActivity.java b/TMessagesProj/src/main/java/org/telegram/ui/Music/MusicPlaylistActivity.java
 new file mode 100644
-index 0000000..5b850fa
+index 0000000..d5983a1
 --- /dev/null
 +++ b/TMessagesProj/src/main/java/org/telegram/ui/Music/MusicPlaylistActivity.java
-@@ -0,0 +1,1751 @@
+@@ -0,0 +1,1775 @@
 +/*
 + * Music tab concept for Telegram for Android.
 + * It is licensed under GNU GPL v. 2 or later, like the rest of the app.
@@ -8995,7 +9306,31 @@ index 0000000..5b850fa
 +                join();
 +            }
 +            announceRemoteControl();
++            announceOtherVersions();
 +        }
++    }
++
++    private String shownVersions;
++
++    /**
++     * In a session, says who has an older or newer build of the app: phones on different builds can pick songs
++     * differently, so the music would not stay the same for everyone. Once per screen for the same people.
++     */
++    private void announceOtherVersions() {
++        if (playlist == null || !cloud.inSession(playlist)) {
++            return;
++        }
++        final ArrayList<Long> older = cloud.olderAppMembers(playlist);
++        final boolean newer = cloud.newerAppSeen(playlist);
++        final String key = older + (newer ? "+newer" : "");
++        if (older.isEmpty() && !newer || key.equals(shownVersions)) {
++            return;
++        }
++        shownVersions = key;
++        final String text = !older.isEmpty()
++            ? LocaleController.formatString(older.size() == 1 ? R.string.MusicTabOlderAppOne : R.string.MusicTabOlderAppMany, MusicFormat.joinNames(older))
++            : getString(R.string.MusicTabNewerApp);
++        BulletinFactory.of(this).createSimpleBulletin(R.raw.info, text).setDuration(org.telegram.ui.Components.Bulletin.DURATION_PROLONG).show();
 +    }
 +
 +    private long shownControllerId;
@@ -10519,10 +10854,10 @@ index 0000000..099d87c
 +    }
 +}
 diff --git a/TMessagesProj/src/main/res/values/strings.xml b/TMessagesProj/src/main/res/values/strings.xml
-index da8c1b7..4649e95 100644
+index da8c1b7..96eb5e4 100644
 --- a/TMessagesProj/src/main/res/values/strings.xml
 +++ b/TMessagesProj/src/main/res/values/strings.xml
-@@ -12175,4 +12175,148 @@
+@@ -12175,4 +12175,155 @@
      <string name="AdsInfoCompactLaunchTitle">Easy to Launch</string>
      <string name="AdsInfoCompactLaunchText">Anyone can launch ads — even with minimal budgets.</string>
      <string name="AdsInfoCompactButton">Launch your Ad</string>
@@ -10609,6 +10944,10 @@ index da8c1b7..4649e95 100644
 +    <string name="MusicTabRemoveFromPlaylist">Remove from playlist</string>
 +    <string name="MusicTabRemovedFrom">Removed «%1$s»</string>
 +    <string name="MusicTabFromChats">Chats and channels</string>
++    <string name="MusicTabFromFriends">Shared by friends</string>
++    <string name="MusicTabFromFriendLine">%1$s, from %2$s</string>
++    <string name="MusicTabNoFriendSongs">No music from friends yet. Songs friends send you in chats show up here.</string>
++    <string name="MusicTabAddedFromFriends">Added to Music: %1$s shared by friends</string>
 +    <string name="MusicTabFromPhone">Files on this phone</string>
 +    <string name="MusicTabFromMusic">From your Music</string>
 +    <string name="MusicTabAddSongsTo">Add songs to %1$s</string>
@@ -10633,6 +10972,9 @@ index da8c1b7..4649e95 100644
 +    <string name="MusicTabListenTogether">Listen together</string>
 +    <string name="MusicTabPlayOnMyOwn">Play on my own</string>
 +    <string name="MusicTabJoinedSession">You\'re listening with %1$s</string>
++    <string name="MusicTabOlderAppOne">%1$s has an older version of the app. Ask them to update, so you all hear the same songs.</string>
++    <string name="MusicTabOlderAppMany">%1$s have an older version of the app. Ask them to update, so you all hear the same songs.</string>
++    <string name="MusicTabNewerApp">Someone here has a newer version of the app. Update yours, so you all hear the same songs.</string>
 +    <string name="MusicTabStartedSession">Listening together. Members can join you.</string>
 +    <string name="MusicTabNowOnYourOwn">You\'re listening on your own. The others go on.</string>
 +    <string name="MusicTabRename">Rename</string>
@@ -10673,10 +11015,10 @@ index da8c1b7..4649e95 100644
  </resources>
 diff --git a/TMessagesProj/src/test/java/org/telegram/messenger/music/MusicCloudTest.java b/TMessagesProj/src/test/java/org/telegram/messenger/music/MusicCloudTest.java
 new file mode 100644
-index 0000000..ee2be31
+index 0000000..6f5d457
 --- /dev/null
 +++ b/TMessagesProj/src/test/java/org/telegram/messenger/music/MusicCloudTest.java
-@@ -0,0 +1,157 @@
+@@ -0,0 +1,196 @@
 +/*
 + * Music tab concept for Telegram for Android.
 + * It is licensed under GNU GPL v. 2 or later, like the rest of the app.
@@ -10755,6 +11097,45 @@ index 0000000..ee2be31
 +        // A damaged id is skipped, the rest still read.
 +        assertArrayEquals(new int[]{5, 7}, MusicCloud.decodeIds("5.!!.7"));
 +        assertArrayEquals(new int[0], MusicCloud.decodeIds(null));
++    }
++
++    private static MusicCloud.Control live(long from, long t, int song, int lastActive) {
++        final MusicCloud.Control c = new MusicCloud.Control();
++        c.kind = MusicCloud.Control.LIVE;
++        c.fromId = from;
++        c.t = t;
++        c.song = song;
++        c.date = lastActive;
++        return c;
++    }
++
++    @Test
++    public void everyPhoneFollowsTheNewestClockEvenWhenItsAuthorWentQuiet() {
++        final int now = 1_000_000;
++        // 7 pressed play 20 minutes ago (their phone has not edited since); 8's clock is older but was edited recently.
++        final MusicCloud.Control quiet = live(7, 5_000, 42, now - 20 * 60);
++        final MusicCloud.Control older = live(8, 4_000, 41, now - 60);
++        final MusicCloud.Control mine = live(9, 3_000, 40, now - 30);
++        // The newest clock says what plays on every phone, 9's own included: nobody falls back to an older one.
++        assertEquals(quiet, MusicCloud.newestState(Arrays.asList(older, quiet, mine), now, 9, true));
++        assertEquals(quiet, MusicCloud.newestState(Arrays.asList(mine, quiet, older), now, 8, true));
++        // This phone's own clock counts only while it is in the session.
++        final MusicCloud.Control mineNewest = live(9, 9_000, 40, now - 30);
++        assertEquals(mineNewest, MusicCloud.newestState(Arrays.asList(older, mineNewest), now, 9, true));
++        assertEquals(older, MusicCloud.newestState(Arrays.asList(older, mineNewest), now, 9, false));
++        // Hours-old clocks and messages without a song (an ended session) say nothing.
++        assertNull(MusicCloud.newestState(Arrays.asList(live(7, 5_000, 42, now - MusicCloud.STATE_SECONDS - 1)), now, 9, true));
++        assertNull(MusicCloud.newestState(Arrays.asList(live(7, 5_000, 0, now)), now, 9, true));
++    }
++
++    @Test
++    public void readsWhichBuildSentAMessage() {
++        // Builds before the marker send none: they count as build 0, so the app can ask those people to update.
++        assertEquals(0, MusicCloud.parseQuery("v=1&a=live&c=9&t=5&m=42&p=0&s=1").build);
++        assertEquals(MusicCloud.APP_BUILD, MusicCloud.parseQuery("v=1&a=live&c=9&t=5&m=42&p=0&s=1&b=" + MusicCloud.APP_BUILD).build);
++        assertEquals(7, MusicCloud.parseQuery("v=1&a=order&c=9&t=5&o=1.2&b=7").build);
++        assertEquals(0, MusicCloud.parseQuery("v=1&a=live&c=9&b=-4").build);
++        assertEquals(Integer.MAX_VALUE, MusicCloud.parseQuery("v=1&a=live&c=9&b=99999999999").build);
 +    }
 +
 +    @Test
@@ -11021,13 +11402,14 @@ index 0000000..38cdd83
 +}
 diff --git a/TMessagesProj/src/test/java/org/telegram/messenger/music/MusicSyncTest.java b/TMessagesProj/src/test/java/org/telegram/messenger/music/MusicSyncTest.java
 new file mode 100644
-index 0000000..0b9fdaa
+index 0000000..87a944e
 --- /dev/null
 +++ b/TMessagesProj/src/test/java/org/telegram/messenger/music/MusicSyncTest.java
-@@ -0,0 +1,101 @@
+@@ -0,0 +1,119 @@
 +package org.telegram.messenger.music;
 +
 +import static org.junit.Assert.assertEquals;
++import static org.junit.Assert.assertFalse;
 +import static org.junit.Assert.assertNull;
 +import static org.junit.Assert.assertTrue;
 +
@@ -11080,6 +11462,23 @@ index 0000000..0b9fdaa
 +        assertEquals(3, pos.position, EPS);
 +        assertNull(MusicSync.positionAt(null, 0, ORDER));
 +        assertNull(MusicSync.positionAt(new MusicSync.Clock("a", 0, true, 0), 0, Collections.emptyList()));
++    }
++
++    @Test
++    public void aPhoneAMomentAheadWaitsForTheSession() {
++        // "a" is 100 s long. The session is 1.5 s from its end; a phone whose copy of "a" already ended plays "b".
++        final MusicSync.Position nearEnd = new MusicSync.Position("a", 0, 98.5);
++        assertTrue(MusicSync.isJustAhead(ORDER, nearEnd, "b", 3));
++        // Further from the end, or a different song, or the same song: the phone is out of step and syncs.
++        assertFalse(MusicSync.isJustAhead(ORDER, new MusicSync.Position("a", 0, 60), "b", 3));
++        assertFalse(MusicSync.isJustAhead(ORDER, nearEnd, "c", 3));
++        assertFalse(MusicSync.isJustAhead(ORDER, nearEnd, "a", 3));
++        // The last song wraps around to the first, as the party queue does.
++        assertTrue(MusicSync.isJustAhead(ORDER, new MusicSync.Position("c", 2, 29), "a", 3));
++        // A one-song playlist always plays the same song: nothing to wait for.
++        assertFalse(MusicSync.isJustAhead(Collections.singletonList(new MusicSync.Entry("a", 100)), nearEnd, "a", 3));
++        assertFalse(MusicSync.isJustAhead(ORDER, null, "b", 3));
++        assertFalse(MusicSync.isJustAhead(ORDER, new MusicSync.Position("a", 7, 99), "b", 3));
 +    }
 +
 +    @Test

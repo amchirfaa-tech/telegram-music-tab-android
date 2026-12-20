@@ -95,6 +95,21 @@ public final class MusicSync {
         return new Position(order.get(i).key, i, absolute - offsets[i]);
     }
 
+    /**
+     * Whether a phone playing {@code currentKey} is only a moment ahead of the session: its song ended by itself and the
+     * next one began, while the session's clock is still in the last {@code toleranceSec} of that song. Song lengths in
+     * the tags are whole seconds and real files end a little earlier or later, so this happens at most song changes, on
+     * some phone. Such a phone waits for the session to catch up instead of jumping back.
+     */
+    public static boolean isJustAhead(List<Entry> order, Position target, String currentKey, double toleranceSec) {
+        if (order == null || target == null || currentKey == null || order.size() < 2 || target.index < 0 || target.index >= order.size()) {
+            return false;
+        }
+        final Entry playing = order.get(target.index);
+        final Entry next = order.get((target.index + 1) % order.size());
+        return next.key.equals(currentKey) && !playing.key.equals(currentKey) && playing.duration - target.position <= toleranceSec;
+    }
+
     public static final int ACTION_NONE = 0;
     public static final int ACTION_NUDGE = 1;
     public static final int ACTION_SEEK = 2;
