@@ -10,7 +10,6 @@ import static org.telegram.messenger.LocaleController.getString;
 import android.os.SystemClock;
 import android.text.TextUtils;
 
-import org.telegram.messenger.AccountInstance;
 import org.telegram.messenger.AndroidUtilities;
 import org.telegram.messenger.BuildVars;
 import org.telegram.messenger.ChatObject;
@@ -18,9 +17,9 @@ import org.telegram.messenger.FileLog;
 import org.telegram.messenger.LocaleController;
 import org.telegram.messenger.MessageObject;
 import org.telegram.messenger.MessagesController;
+import org.telegram.messenger.MessagesStorage;
 import org.telegram.messenger.NotificationCenter;
 import org.telegram.messenger.R;
-import org.telegram.messenger.SendMessagesHelper;
 import org.telegram.messenger.UserConfig;
 import org.telegram.messenger.Utilities;
 import org.telegram.tgnet.ConnectionsManager;
@@ -70,7 +69,7 @@ public class MusicCloud implements NotificationCenter.NotificationCenterDelegate
      * builds before December 20, 2026. Phones on different builds can pick songs differently, so the app tells the user
      * who should update.
      */
-    public static final int APP_BUILD = 3;
+    public static final int APP_BUILD = 5;
 
     /** A session message nobody edited for this long is over: its host left without ending it. */
     private static final int STALE_SECONDS = 12 * 60;
@@ -280,8 +279,13 @@ public class MusicCloud implements NotificationCenter.NotificationCenterDelegate
     private static final class Runtime {
         final HashMap<Long, Control> lives = new HashMap<>();
         Control card;
+        boolean sendingCard;
         long lastRefresh;
         boolean refreshing;
+        /** Something changed while the group was being read: it is read once more. */
+        boolean refreshAgain;
+        /** The group's songs were read, so it is known which of the playlist's songs it still needs. */
+        boolean songsLoaded;
         /** Reactions already seen per song message, to animate only new ones. */
         final HashMap<Integer, HashSet<String>> seenReactions = new HashMap<>();
         /** Session messages this user reacted to with {@link #PRESENCE}. */
@@ -307,6 +311,7 @@ public class MusicCloud implements NotificationCenter.NotificationCenterDelegate
 
     public final int currentAccount;
     private final MusicLibrary library;
+    private final MusicPosting posting;
     private final ArrayList<Listener> listeners = new ArrayList<>();
     private final HashMap<Long, Runtime> runtimes = new HashMap<>();
     private boolean observing;
@@ -325,10 +330,13 @@ public class MusicCloud implements NotificationCenter.NotificationCenterDelegate
     private int publishFailures;
     private long waitUntil;
     private static final int MAX_PUBLISH_RETRIES = 5;
+    /** How far ahead another phone's clock may be for a press here to still win over that phone's last one. */
+    private static final long MAX_CLOCK_AHEAD_MS = 10 * 1000L;
 
     private MusicCloud(int account) {
         currentAccount = account;
         library = MusicLibrary.getInstance(account);
+        posting = new MusicPosting(account, library, this);
     }
 
     public void addListener(Listener listener) {
@@ -369,6 +377,7 @@ public class MusicCloud implements NotificationCenter.NotificationCenterDelegate
             return;
         }
         observing = true;
+        measureClock();
         deleteLeftoverLogs();
         useFallbackLink = MessagesController.getMainSettings(currentAccount).getBoolean("music_link_fallback", false);
         final NotificationCenter nc = NotificationCenter.getInstance(currentAccount);
@@ -377,15 +386,101 @@ public class MusicCloud implements NotificationCenter.NotificationCenterDelegate
         nc.addObserver(this, NotificationCenter.messagesDeleted);
         nc.addObserver(this, NotificationCenter.didUpdateReactions);
         nc.addObserver(this, NotificationCenter.updateInterfaces);
+        nc.addObserver(this, NotificationCenter.messageReceivedByServer);
+        nc.addObserver(this, NotificationCenter.messageSendError);
         // A session this phone hosted before the app restarted cannot go on: close it for the others.
         for (MusicLibrary.Playlist p : library.getPlaylists()) {
             if (p.isShared()) {
                 p.together = false;
                 if (p.myLiveMsgId != 0) {
-                    endLiveMessage(p);
+                    withPeer(-p.chatId, () -> {
+                        if (sessionChatId != p.chatId) {
+                            endLiveMessage(p);
+                        }
+                    });
                 }
             }
         }
+        loadPeople();
+    }
+
+    /**
+     * Goes on with what was unfinished when the app closed: songs that wait to be posted, or a session to close for the
+     * others. Without this it would wait until the user opens Music.
+     */
+    public static void resume(int account) {
+        if (MusicLibrary.hasUnfinished(account)) {
+            // Not while the app is busy starting.
+            AndroidUtilities.runOnUIThread(() -> getInstance(account).refreshUnfinished(), 2500);
+        }
+    }
+
+    private void refreshUnfinished() {
+        for (MusicLibrary.Playlist p : library.getPlaylists()) {
+            if (p.isUnfinished()) {
+                refresh(p, false);
+            }
+        }
+    }
+
+    /** Names and photos of the shared playlists' people, from the phone's storage: Telegram keeps only those of open chats in memory. */
+    private void loadPeople() {
+        final HashSet<Long> unknown = new HashSet<>();
+        for (MusicLibrary.Playlist p : library.getPlaylists()) {
+            if (p.isShared()) {
+                unknown.addAll(p.memberIds);
+                for (MusicLibrary.Item item : p.items) {
+                    unknown.add(item.addedBy);
+                }
+            }
+        }
+        final ArrayList<Long> ids = new ArrayList<>();
+        for (Long id : unknown) {
+            if (id != null && id > 0 && mc().getUser(id) == null) {
+                ids.add(id);
+            }
+        }
+        if (ids.isEmpty()) {
+            return;
+        }
+        final MessagesStorage storage = MessagesStorage.getInstance(currentAccount);
+        storage.getStorageQueue().postRunnable(() -> {
+            final ArrayList<TLRPC.User> users = storage.getUsers(ids);
+            AndroidUtilities.runOnUIThread(() -> {
+                mc().putUsers(users, true);
+                for (MusicLibrary.Playlist p : new ArrayList<>(library.getPlaylists())) {
+                    if (p.isShared()) {
+                        notifySession(p);
+                    }
+                }
+            });
+        });
+    }
+
+    /**
+     * Goes on once a chat is in memory. Telegram keeps only the chats it showed lately there; a request about another one
+     * goes out with a wrong address and fails, so it is read from the phone's storage first.
+     */
+    void withPeer(long dialogId, Runnable next) {
+        final MessagesController mc = mc();
+        if (dialogId == 0 || dialogId == me() || (dialogId > 0 ? mc.getUser(dialogId) != null : mc.getChat(-dialogId) != null)) {
+            next.run();
+            return;
+        }
+        Utilities.globalQueue.postRunnable(() -> {
+            final MessagesStorage storage = MessagesStorage.getInstance(currentAccount);
+            final TLRPC.User user = dialogId > 0 ? storage.getUserSync(dialogId) : null;
+            final TLRPC.Chat chat = dialogId < 0 ? storage.getChatSync(-dialogId) : null;
+            AndroidUtilities.runOnUIThread(() -> {
+                if (user != null) {
+                    mc.putUser(user, true);
+                }
+                if (chat != null) {
+                    mc.putChat(chat, true);
+                }
+                next.run();
+            });
+        });
     }
 
     private MessagesController mc() {
@@ -408,13 +503,78 @@ public class MusicCloud implements NotificationCenter.NotificationCenterDelegate
         return rt;
     }
 
+    // ------------------------------------------------------------------ clock
+
+    /** How many times Telegram's clock is asked for one measurement; the quickest answer counts. */
+    private static final int CLOCK_SAMPLES = 5;
+    /** An answer that took longer than this says too little about the time. */
+    private static final long CLOCK_MAX_ROUND_TRIP_MS = 3000;
+    /** A phone's own timer strays a few hundredths of a second in this time. */
+    private static final long CLOCK_VALID_MS = 10 * 60 * 1000L;
+    private static final long CLOCK_RETRY_MS = 30 * 1000L;
+
+    /** Telegram's time minus this phone's uptime, in ms; null until it is measured. */
+    private Long clockOffset;
+    private long clockMeasuredAt;
+    private long clockAskedAt;
+    private boolean measuringClock;
+
     /**
-     * Wall-clock time in ms that members' phones agree on. Phones keep network time, which is closer than the
-     * second-grained offset the app keeps to Telegram's servers, so that offset is used only when a clock is clearly off.
+     * The time members' phones agree on, in ms: Telegram's own, measured to about a tenth of a second. Until that is done,
+     * the phone's clock has to do; it can be seconds off when the phone's time was set by hand or strayed.
      */
     public long now() {
+        if (clockOffset != null) {
+            return SystemClock.elapsedRealtime() + clockOffset;
+        }
         final int diff = cm().getTimeDifference();
         return System.currentTimeMillis() + (Math.abs(diff) > 2 ? diff * 1000L : 0);
+    }
+
+    /** Measures Telegram's clock, unless that was done lately. */
+    private void measureClock() {
+        final long t = SystemClock.elapsedRealtime();
+        if (measuringClock || clockOffset != null && t - clockMeasuredAt < CLOCK_VALID_MS || clockAskedAt != 0 && t - clockAskedAt < CLOCK_RETRY_MS) {
+            return;
+        }
+        measuringClock = true;
+        clockAskedAt = t;
+        sampleClock(new ArrayList<>(), CLOCK_SAMPLES);
+    }
+
+    /** Every answer of Telegram's servers carries their time, to the millisecond. */
+    private void sampleClock(ArrayList<MusicSync.Sample> samples, int left) {
+        final long sent = SystemClock.elapsedRealtime();
+        cm().sendRequest(new TLRPC.TL_help_getNearestDc(), (response, error, serverTime) -> {
+            final long received = SystemClock.elapsedRealtime();
+            AndroidUtilities.runOnUIThread(() -> {
+                if (serverTime > 0 && received - sent <= CLOCK_MAX_ROUND_TRIP_MS) {
+                    samples.add(new MusicSync.Sample(sent, serverTime, received));
+                }
+                if (left > 1 && serverTime > 0) {
+                    sampleClock(samples, left - 1);
+                } else {
+                    onClockMeasured(MusicSync.estimateClockOffset(samples));
+                }
+            });
+        }, ConnectionsManager.RequestFlagFailOnServerErrors, ConnectionsManager.ConnectionTypeGeneric, ConnectionsManager.DEFAULT_DATACENTER_ID);
+    }
+
+    private void onClockMeasured(MusicSync.Offset measured) {
+        measuringClock = false;
+        if (measured.rtt == Double.POSITIVE_INFINITY) {
+            return;
+        }
+        final long before = now();
+        clockOffset = Math.round(measured.offset);
+        clockMeasuredAt = SystemClock.elapsedRealtime();
+        final long shift = now() - before;
+        final MusicLibrary.Playlist p = sessionPlaylist();
+        final Session s = activeSession(p);
+        if (Math.abs(shift) > 200 && s != null && s.hostId == me()) {
+            // What this phone told the others about its song was by the old clock.
+            publish(p, new MusicSync.Clock(s.clock.key, s.clock.position, s.clock.playing, s.clock.at + shift));
+        }
     }
 
     public TLRPC.Chat getChat(MusicLibrary.Playlist p) {
@@ -438,11 +598,10 @@ public class MusicCloud implements NotificationCenter.NotificationCenterDelegate
     }
 
     /**
-     * Shares a playlist from this phone: makes a group for it, pins the card and posts the songs, in order. Members
-     * are added next, with Telegram's own add-members screen.
+     * Shares a playlist from this phone: makes a group for it and pins the card there. The songs follow, in order, and
+     * stay in the list while they are posted. Members are added next, with Telegram's own add-members screen.
      */
     public void share(MusicLibrary.Playlist p, Utilities.Callback<String> done) {
-        final List<MusicLibrary.Track> tracks = library.playlistTracks(p);
         final TLRPC.TL_channels_createChannel req = new TLRPC.TL_channels_createChannel();
         req.megagroup = true;
         req.title = groupTitle(p);
@@ -466,21 +625,54 @@ public class MusicCloud implements NotificationCenter.NotificationCenterDelegate
             }
             library.makeShared(p, chat.id);
             allowMembersToInvite(chat);
-            sendCard(p, () -> postSongs(p, tracks, failed -> {
-                refresh(p, true);
-                done.run(failed > 0 ? "PARTLY:" + failed : null);
-            }));
+            sendCard(p, sent -> {
+                // Without a card (no connection just then) it is sent again when the group is read next.
+                postWaiting(p);
+                done.run(null);
+            });
         }));
     }
 
     /** Makes one of the user's groups the playlist's home: the songs are posted there and the group becomes the list. */
     public void shareToGroup(MusicLibrary.Playlist p, long chatId, Utilities.Callback<String> done) {
-        final List<MusicLibrary.Track> tracks = library.playlistTracks(p);
+        final TLRPC.Chat chat = mc().getChat(chatId);
+        if (chat != null && !(ChatObject.canSendMusic(chat) && ChatObject.canSendPlain(chat))) {
+            done.run("CHAT_SEND_FORBIDDEN");
+            return;
+        }
         library.makeShared(p, chatId);
-        sendCard(p, () -> postSongs(p, tracks, failed -> {
+        sendCard(p, sent -> {
+            if (sent) {
+                postWaiting(p);
+                done.run(null);
+            } else {
+                library.unshare(p);
+                done.run("UNKNOWN");
+            }
+        });
+    }
+
+    /** Posts the playlist's songs its group does not have yet, once it is known which those are. */
+    void postWaiting(MusicLibrary.Playlist p) {
+        if (p == null || !p.isShared()) {
+            return;
+        }
+        final Runtime rt = runtime(p.chatId);
+        if (rt.sendingCard) {
+            return;
+        }
+        if (rt.songsLoaded) {
+            posting.start(p);
+        } else {
             refresh(p, true);
-            done.run(failed > 0 ? "PARTLY:" + failed : null);
-        }));
+        }
+    }
+
+    /** Tries again to post the songs the group did not take. */
+    public void postAgain(MusicLibrary.Playlist p) {
+        if (p != null && p.isShared()) {
+            posting.retry(p);
+        }
     }
 
     /** Adds the chosen people to the playlist's group, with the app's usual errors and invite-link fallback. */
@@ -547,122 +739,60 @@ public class MusicCloud implements NotificationCenter.NotificationCenterDelegate
         }
     }
 
-    private void notifyError(MusicLibrary.Playlist p, String text) {
+    void notifyError(MusicLibrary.Playlist p, String text) {
         for (Listener l : new ArrayList<>(listeners)) {
             l.onCloudError(p, text);
         }
     }
 
-    private void sendCard(MusicLibrary.Playlist p, Runnable next) {
+    private void sendCard(MusicLibrary.Playlist p, Utilities.Callback<Boolean> next) {
+        final Runtime rt = runtime(p.chatId);
+        rt.sendingCard = true;
         final String title = groupTitle(p);
-        final String text = title + "\n" + getString(R.string.MusicTabCardText) + " " + HASHTAG;
-        final String query = "v=1&a=card&c=" + p.chatId + "&e=" + enc(p.emoji) + "&h=" + p.hue1 + "." + p.hue2;
-        final TLRPC.TL_messageEntityBold bold = new TLRPC.TL_messageEntityBold();
-        bold.offset = 0;
-        bold.length = title.length();
-        sendControl(p.chatId, text, 0, title.length(), query, bold, true, message -> {
+        sendControl(p.chatId, cardText(title), 0, title.length(), cardQuery(p), bold(title.length()), true, message -> {
+            rt.sendingCard = false;
             if (message != null) {
+                p.cardPending = false;
+                library.saveSoon();
                 final TLRPC.Chat chat = mc().getChat(p.chatId);
                 if (chat != null && ChatObject.canPinMessages(chat)) {
                     mc().pinMessage(chat, null, message.id, false, false, false);
                 }
             }
-            next.run();
+            next.run(message != null);
         });
+    }
+
+    private static String cardText(String title) {
+        return title + "\n" + getString(R.string.MusicTabCardText) + " " + HASHTAG;
+    }
+
+    private static String cardQuery(MusicLibrary.Playlist p) {
+        return "v=1&a=card&c=" + p.chatId + "&e=" + enc(p.emoji) + "&h=" + p.hue1 + "." + p.hue2;
+    }
+
+    private static TLRPC.MessageEntity bold(int length) {
+        final TLRPC.TL_messageEntityBold bold = new TLRPC.TL_messageEntityBold();
+        bold.offset = 0;
+        bold.length = length;
+        return bold;
     }
 
     /**
-     * Posts songs to a playlist's group in their order: songs from chats are forwarded, so nothing is uploaded again and
-     * their source is credited; songs from the phone are uploaded. Returns through {@code done} how many could not go.
+     * Adds songs to a shared playlist: they are in its list at once and are posted to its group. Returns how many are
+     * new to it.
      */
-    public void postSongs(MusicLibrary.Playlist p, List<MusicLibrary.Track> tracks, Utilities.Callback<Integer> done) {
-        final ArrayList<ArrayList<MusicLibrary.Track>> runs = new ArrayList<>();
-        final ArrayList<MessageObject> files = new ArrayList<>();
-        ArrayList<MusicLibrary.Track> run = null;
-        long runDialog = 0;
-        for (MusicLibrary.Track track : tracks) {
-            if (track.isFromPhone()) {
-                final MessageObject local = library.getMessageObject(track);
-                if (local != null) {
-                    files.add(local);
-                }
-                continue;
-            }
-            if (track.dialogId == 0 || track.messageId == 0) {
-                continue;
-            }
-            if (run == null || runDialog != track.dialogId || run.size() >= 100) {
-                runs.add(run = new ArrayList<>());
-                runDialog = track.dialogId;
-            }
-            run.add(track);
-        }
-        forwardRuns(p, runs, 0, 0, failed -> {
-            if (!files.isEmpty()) {
-                SendMessagesHelper.prepareSendingAudioDocuments(AccountInstance.getInstance(currentAccount), files, null, -p.chatId, null, null, null, false, 0, 0, null, null, 0, false, 0);
-            }
-            done.run(failed);
-        });
-    }
-
-    private void forwardRuns(MusicLibrary.Playlist p, ArrayList<ArrayList<MusicLibrary.Track>> runs, int index, int failed, Utilities.Callback<Integer> done) {
-        if (index >= runs.size()) {
-            done.run(failed);
-            return;
-        }
-        final ArrayList<MusicLibrary.Track> run = runs.get(index);
-        final TLRPC.TL_messages_forwardMessages req = new TLRPC.TL_messages_forwardMessages();
-        req.from_peer = mc().getInputPeer(run.get(0).dialogId);
-        req.to_peer = peer(p.chatId);
-        req.silent = true;
-        // A song a friend sent in a private chat goes to the group without their name on it: that chat stays private.
-        req.drop_author = run.get(0).dialogId > 0 && run.get(0).dialogId != me();
-        for (MusicLibrary.Track track : run) {
-            req.id.add(track.messageId);
-            req.random_id.add(Utilities.random.nextLong());
-        }
-        cm().sendRequest(req, (res, err) -> AndroidUtilities.runOnUIThread(() -> {
-            int f = failed;
-            if (res instanceof TLRPC.Updates) {
-                mc().processUpdates((TLRPC.Updates) res, false);
-            } else {
-                f += run.size();
-                if (err != null) {
-                    FileLog.e("music: forward failed " + err.text);
-                }
-            }
-            forwardRuns(p, runs, index + 1, f, done);
-        }));
-    }
-
-    /** Adds songs to a shared playlist by posting them to its group. Returns how many will be posted. */
-    public int addSongs(MusicLibrary.Playlist p, List<MusicLibrary.Track> tracks, Utilities.Callback<Integer> done) {
+    public int addSongs(MusicLibrary.Playlist p, List<MusicLibrary.Track> tracks) {
         final TLRPC.Chat chat = getChat(p);
         if (chat != null && !ChatObject.canSendMusic(chat)) {
             notifyError(p, getString(R.string.MusicTabCantAddSongs));
             return 0;
         }
-        final HashSet<String> present = new HashSet<>();
-        for (MusicLibrary.Item item : p.items) {
-            present.add(item.trackKey);
+        final int added = library.append(p, tracks, me());
+        if (added > 0) {
+            postWaiting(p);
         }
-        final ArrayList<MusicLibrary.Track> fresh = new ArrayList<>();
-        for (MusicLibrary.Track track : tracks) {
-            if (track != null && present.add(track.key)) {
-                fresh.add(track);
-            }
-        }
-        if (!fresh.isEmpty()) {
-            postSongs(p, fresh, failed -> {
-                if (failed > 0) {
-                    notifyError(p, describeError("PARTLY:" + failed));
-                }
-                if (done != null) {
-                    done.run(failed);
-                }
-            });
-        }
-        return fresh.size();
+        return added;
     }
 
     public boolean canRemove(MusicLibrary.Playlist p, MusicLibrary.Item item) {
@@ -673,12 +803,16 @@ public class MusicCloud implements NotificationCenter.NotificationCenterDelegate
             return true;
         }
         final TLRPC.Chat chat = getChat(p);
-        return item.addedBy == me() || chat != null && (chat.creator || ChatObject.canUserDoAdminAction(chat, ChatObject.ACTION_DELETE_MESSAGES));
+        return library.isMe(item.addedBy) || chat != null && (chat.creator || ChatObject.canUserDoAdminAction(chat, ChatObject.ACTION_DELETE_MESSAGES));
     }
 
     /** Removes a song from a shared playlist: its message is deleted from the group for everyone. */
     public void removeSong(MusicLibrary.Playlist p, MusicLibrary.Item item) {
-        if (p == null || item == null || item.messageId == 0) {
+        if (p == null || item == null) {
+            return;
+        }
+        if (!item.isPosted()) {
+            posting.onRemoved(p, item);
             return;
         }
         final ArrayList<Integer> ids = new ArrayList<>();
@@ -692,8 +826,15 @@ public class MusicCloud implements NotificationCenter.NotificationCenterDelegate
     }
 
     public void rename(MusicLibrary.Playlist p, String title) {
-        if (canRename(p)) {
-            mc().changeChatTitle(p.chatId, (TextUtils.isEmpty(p.emoji) ? "🎵" : p.emoji) + " " + title.trim());
+        if (!canRename(p)) {
+            return;
+        }
+        final String name = (TextUtils.isEmpty(p.emoji) ? "🎵" : p.emoji) + " " + title.trim();
+        mc().changeChatTitle(p.chatId, name);
+        // The pinned card says the name too. Only its author can change it.
+        final Control card = runtime(p.chatId).card;
+        if (card != null && card.messageId != 0 && card.fromId == me()) {
+            editControl(p.chatId, card.messageId, cardText(name), 0, name.length(), cardQuery(p), bold(name.length()), null);
         }
     }
 
@@ -881,6 +1022,19 @@ public class MusicCloud implements NotificationCenter.NotificationCenterDelegate
         return false;
     }
 
+    /** Whether somebody besides this user listens in the playlist's session. */
+    public boolean hasOtherListeners(MusicLibrary.Playlist p) {
+        final Session s = activeSession(p);
+        if (s != null) {
+            for (Long id : s.listeners) {
+                if (id != me()) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
     /** Whether anyone in the session still has a session message on (not only reactions). */
     public boolean hasLiveAuthor(MusicLibrary.Playlist p) {
         if (p == null || !p.isShared()) {
@@ -907,6 +1061,7 @@ public class MusicCloud implements NotificationCenter.NotificationCenterDelegate
         p.together = true;
         lastPublished = null;
         publishFailures = 0;
+        measureClock();
         keepPresence(p);
         scheduleHeartbeat();
         notifySession(p);
@@ -942,9 +1097,13 @@ public class MusicCloud implements NotificationCenter.NotificationCenterDelegate
         if (!inSession(p) || clock == null || clock.key == null || !clock.key.startsWith("m")) {
             return;
         }
+        final Runtime rt = runtime(p.chatId);
+        final Control newest = newestState(rt.lives.values(), cm().getCurrentTime(), me(), true);
+        if (newest != null) {
+            clock = MusicSync.newerThan(clock, newest.t, MAX_CLOCK_AHEAD_MS);
+        }
         pendingClock = clock;
         // Seen here at once, so this phone's own view of the session does not wait for the server.
-        final Runtime rt = runtime(p.chatId);
         final Control local = liveControl(p, clock, false);
         final Control previous = rt.lives.get(me());
         local.message = previous == null ? null : previous.message;
@@ -976,6 +1135,7 @@ public class MusicCloud implements NotificationCenter.NotificationCenterDelegate
             // The same state, so it does not take over from a newer control; only the message's edit time moves.
             sendLive(p, lastPublished, false, ++beats);
         }
+        measureClock();
         scheduleHeartbeat();
     }
 
@@ -1175,11 +1335,14 @@ public class MusicCloud implements NotificationCenter.NotificationCenterDelegate
         if (err == null || err.text == null) {
             return;
         }
-        final int underscore = err.text.lastIndexOf('_');
-        if ((err.text.startsWith("FLOOD_WAIT") || err.text.startsWith("SLOWMODE_WAIT") || err.text.startsWith("FLOOD_PREMIUM_WAIT")) && underscore > 0) {
-            final long seconds = Math.min(300, Math.max(1, parseLong(err.text.substring(underscore + 1))));
-            waitUntil = Math.max(waitUntil, SystemClock.elapsedRealtime() + seconds * 1000L);
+        if (err.text.startsWith("FLOOD_WAIT") || err.text.startsWith("SLOWMODE_WAIT") || err.text.startsWith("FLOOD_PREMIUM_WAIT")) {
+            waitUntil = Math.max(waitUntil, SystemClock.elapsedRealtime() + Math.min(300, waitSeconds(err.text)) * 1000L);
         }
+    }
+
+    /** The seconds in an error like {@code SLOWMODE_WAIT_30}; at least one. */
+    static long waitSeconds(String error) {
+        return Math.max(1, Math.min(24 * 60 * 60, parseLong(error.substring(error.lastIndexOf('_') + 1))));
     }
 
     private void editControl(long chatId, int messageId, String text, int linkOffset, int linkLength, String query, TLRPC.MessageEntity extra, Utilities.Callback<TLRPC.TL_error> done) {
@@ -1260,20 +1423,30 @@ public class MusicCloud implements NotificationCenter.NotificationCenterDelegate
         start();
         final Runtime rt = runtime(p.chatId);
         final long t = SystemClock.elapsedRealtime();
-        if (rt.refreshing || !force && rt.lastRefresh != 0 && t - rt.lastRefresh < REFRESH_MS) {
+        if (rt.refreshing) {
+            rt.refreshAgain |= force;
+            return;
+        }
+        if (!force && rt.lastRefresh != 0 && t - rt.lastRefresh < REFRESH_MS) {
             return;
         }
         rt.refreshing = true;
         rt.lastRefresh = t;
-        final TLRPC.Chat chat = getChat(p);
-        if (chat != null) {
-            library.applyChatTitle(p, chat.title);
-        }
-        loadSongs(p, 0, new ArrayList<>(), () -> loadControls(p, () -> loadMembers(p, () -> {
-            rt.refreshing = false;
-            // Screens waiting for the group to be read (to join its session) go on now.
-            notifySession(p);
-        })));
+        withPeer(-p.chatId, () -> {
+            final TLRPC.Chat chat = getChat(p);
+            if (chat != null) {
+                library.applyChatTitle(p, chat.title);
+            }
+            loadSongs(p, 0, new ArrayList<>(), () -> loadControls(p, () -> loadMembers(p, () -> {
+                rt.refreshing = false;
+                // Screens waiting for the group to be read (to join its session) go on now.
+                notifySession(p);
+                if (rt.refreshAgain) {
+                    rt.refreshAgain = false;
+                    refresh(p, true);
+                }
+            })));
+        });
     }
 
     /** Refreshes every shared playlist and looks for ones shared with this user since. */
@@ -1288,6 +1461,8 @@ public class MusicCloud implements NotificationCenter.NotificationCenterDelegate
     }
 
     private void loadSongs(MusicLibrary.Playlist p, int offsetId, ArrayList<MessageObject> acc, Runnable next) {
+        // Without the chat the request has a wrong address, and its failure says nothing about the group.
+        final boolean known = getChat(p) != null;
         final TLRPC.TL_messages_search req = new TLRPC.TL_messages_search();
         req.peer = peer(p.chatId);
         req.q = "";
@@ -1296,7 +1471,7 @@ public class MusicCloud implements NotificationCenter.NotificationCenterDelegate
         req.offset_id = offsetId;
         cm().sendRequestTyped(req, AndroidUtilities::runOnUIThread, (res, err) -> {
             if (res == null) {
-                if (err != null && ("CHANNEL_PRIVATE".equals(err.text) || "CHAT_ID_INVALID".equals(err.text) || "CHANNEL_INVALID".equals(err.text))) {
+                if (known && err != null && ("CHANNEL_PRIVATE".equals(err.text) || "CHAT_ID_INVALID".equals(err.text) || "CHANNEL_INVALID".equals(err.text))) {
                     // The user left the group or was removed: the playlist is not theirs any more.
                     library.dismissShared(p);
                 }
@@ -1318,6 +1493,12 @@ public class MusicCloud implements NotificationCenter.NotificationCenterDelegate
                 return;
             }
             library.setSharedSongs(p, acc);
+            final Runtime rt = runtime(p.chatId);
+            rt.songsLoaded = true;
+            posting.checkUploads(p);
+            if (!rt.sendingCard) {
+                posting.start(p);
+            }
             next.run();
         });
     }
@@ -1341,6 +1522,11 @@ public class MusicCloud implements NotificationCenter.NotificationCenterDelegate
                 }
                 maybeAllowInvites(p);
                 notifySession(p);
+                final Runtime rt = runtime(p.chatId);
+                if (p.cardPending && rt.card == null && !rt.sendingCard) {
+                    // Sharing was cut short before the group got its card: without one the others do not see a playlist.
+                    sendCard(p, sent -> postWaiting(p));
+                }
             }
             next.run();
         });
@@ -1517,6 +1703,7 @@ public class MusicCloud implements NotificationCenter.NotificationCenterDelegate
         final Runtime rt = runtime(p.chatId);
         switch (c.kind) {
             case Control.CARD:
+                p.cardPending = false;
                 if (rt.card == null || c.messageId >= rt.card.messageId) {
                     rt.card = c;
                     library.applyCard(p, c.emoji, c.hue1, c.hue2);
@@ -1582,6 +1769,14 @@ public class MusicCloud implements NotificationCenter.NotificationCenterDelegate
             if (dialogId < 0) {
                 onReactions(-dialogId, (Integer) args[1], (TLRPC.MessageReactions) args[2]);
             }
+        } else if (id == NotificationCenter.messageReceivedByServer) {
+            final boolean scheduled = args.length > 6 && args[6] instanceof Boolean && (Boolean) args[6];
+            final long dialogId = args[3] instanceof Long ? (Long) args[3] : 0;
+            if (dialogId < 0 && !scheduled) {
+                onSent(-dialogId, (Integer) args[0], (TLRPC.Message) args[2]);
+            }
+        } else if (id == NotificationCenter.messageSendError) {
+            posting.onSendError((Integer) args[0]);
         } else if (id == NotificationCenter.updateInterfaces) {
             final int mask = (Integer) args[0];
             if ((mask & MessagesController.UPDATE_MASK_CHAT_NAME) != 0) {
@@ -1625,6 +1820,11 @@ public class MusicCloud implements NotificationCenter.NotificationCenterDelegate
                 continue;
             }
             if (mo.isMusic()) {
+                if (mo.getId() < 0) {
+                    // Not in the group yet: only its sender has it.
+                    posting.onSending(p, mo);
+                    continue;
+                }
                 final long from = mo.getFromChatId();
                 final MusicLibrary.Track track = library.addSharedSong(p, mo);
                 if (track != null && from != me()) {
@@ -1670,6 +1870,22 @@ public class MusicCloud implements NotificationCenter.NotificationCenterDelegate
         }
     }
 
+    /** One of this user's own messages reached the group. */
+    private void onSent(long chatId, int oldId, TLRPC.Message message) {
+        final MusicLibrary.Playlist p = library.playlistForChat(chatId);
+        if (p == null) {
+            return;
+        }
+        if (message == null) {
+            // Telegram told only its id.
+            if (library.itemBySendingId(p, oldId) != null) {
+                refresh(p, true);
+            }
+        } else if (message.id > 0 && MessageObject.isMusicMessage(message)) {
+            posting.onSent(p, oldId, new MessageObject(currentAccount, message, false, true));
+        }
+    }
+
     private void onEdited(long chatId, ArrayList<MessageObject> messages) {
         final MusicLibrary.Playlist p = library.playlistForChat(chatId);
         if (p == null) {
@@ -1699,6 +1915,7 @@ public class MusicCloud implements NotificationCenter.NotificationCenterDelegate
                 continue;
             }
             library.removeSharedSongs(p, ids);
+            posting.onDeleted(p, ids);
             final Runtime rt = runtimes.get(p.chatId);
             if (rt != null) {
                 boolean changed = false;
@@ -1768,6 +1985,9 @@ public class MusicCloud implements NotificationCenter.NotificationCenterDelegate
         }
         if (error.startsWith("FLOOD_WAIT")) {
             return getString(R.string.FloodWait);
+        }
+        if ("CHAT_SEND_FORBIDDEN".equals(error)) {
+            return getString(R.string.MusicTabCantAddSongs);
         }
         if ("CHANNELS_TOO_MUCH".equals(error)) {
             return getString(R.string.MusicTabTooManyGroups);

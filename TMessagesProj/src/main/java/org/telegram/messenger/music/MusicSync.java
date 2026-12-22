@@ -96,18 +96,109 @@ public final class MusicSync {
     }
 
     /**
+     * How far the session is ahead of a phone that is at {@code position} of the clock's own song, in seconds. By its
+     * length in the tags that song can be over while its last moment is still heard, so this does not look at the songs
+     * after it as {@link #positionAt} does. But the playlist plays round and round: whole rounds do not count.
+     */
+    public static double gap(Clock clock, long nowMs, List<Entry> order, double position) {
+        double total = 0;
+        for (int i = 0; i < order.size(); i++) {
+            total += Math.max(0, order.get(i).duration);
+        }
+        final double gap = clock.position + (clock.playing ? Math.max(0, (nowMs - clock.at) / 1000.0) : 0) - position;
+        return total > 0 ? gap - total * Math.rint(gap / total) : gap;
+    }
+
+    /**
      * Whether a phone playing {@code currentKey} is only a moment ahead of the session: its song ended by itself and the
      * next one began, while the session's clock is still in the last {@code toleranceSec} of that song. Song lengths in
      * the tags are whole seconds and real files end a little earlier or later, so this happens at most song changes, on
-     * some phone. Such a phone waits for the session to catch up instead of jumping back.
+     * some phone. Such a phone waits for the session to catch up instead of jumping back. A session that is paused does
+     * not catch up: then the phone goes back.
      */
-    public static boolean isJustAhead(List<Entry> order, Position target, String currentKey, double toleranceSec) {
-        if (order == null || target == null || currentKey == null || order.size() < 2 || target.index < 0 || target.index >= order.size()) {
+    public static boolean isJustAhead(boolean playing, List<Entry> order, Position target, String currentKey, double toleranceSec) {
+        if (!playing || order == null || target == null || currentKey == null || order.size() < 2 || target.index < 0 || target.index >= order.size()) {
             return false;
         }
-        final Entry playing = order.get(target.index);
+        final Entry song = order.get(target.index);
         final Entry next = order.get((target.index + 1) % order.size());
-        return next.key.equals(currentKey) && !playing.key.equals(currentKey) && playing.duration - target.position <= toleranceSec;
+        return next.key.equals(currentKey) && !song.key.equals(currentKey) && song.duration - target.position <= toleranceSec;
+    }
+
+    /**
+     * The state a press sends, {@code mine}, made newer than the state it changes: the newest one wins on every phone,
+     * and the phone that set the last one can have a clock slightly ahead of this one. A state from much further in the
+     * future comes from a clock that is plainly wrong, and is left to time.
+     */
+    public static Clock newerThan(Clock mine, long newestAt, long maxAheadMs) {
+        if (mine == null || mine.at > newestAt || newestAt - mine.at > maxAheadMs) {
+            return mine;
+        }
+        final long at = newestAt + 1;
+        return new Clock(mine.key, mine.playing ? mine.position + (at - mine.at) / 1000.0 : mine.position, mine.playing, at);
+    }
+
+    /** Nothing to do. */
+    public static final int OWN_NOTHING = 0;
+    /** The user's own control: everyone follows. */
+    public static final int OWN_TELL = 1;
+    /** Paused by an interruption: only this phone waits, the others go on. */
+    public static final int OWN_HOLD = 2;
+    /** Paused by an interruption with nobody else listening: the session waits too. */
+    public static final int OWN_HOLD_ALONE = 3;
+    /** Playing again after an interruption: go to where the others are. */
+    public static final int OWN_RETURN = 4;
+    /** Playing again after an interruption, and the session is paused: it goes on for everyone from there. */
+    public static final int OWN_GO_ON = 5;
+
+    /**
+     * What a phone in a session does when its own player pauses, goes on or starts a song. A call, headphones pulled out
+     * or another app's sound pauses that phone and not the session: it changes nothing for the others until it plays
+     * again, and then goes to where they are.
+     *
+     * @param held            this phone waits after such an interruption
+     * @param paused          its player is paused now
+     * @param byInterruption  the player just stopped or went on by itself, not because the user pressed something
+     * @param othersListening somebody else is in the session
+     * @param sessionPlaying  the session plays
+     * @param sessionMine     this user controlled the session last (or there is no session state yet)
+     */
+    public static int onOwnPlayback(boolean held, boolean paused, boolean byInterruption, boolean othersListening, boolean sessionPlaying, boolean sessionMine) {
+        if (held) {
+            if (paused) {
+                return OWN_NOTHING;
+            }
+            // Someone else paused the music for everyone in the meantime: it stays paused unless the user presses play.
+            return sessionPlaying || byInterruption && !sessionMine ? OWN_RETURN : OWN_GO_ON;
+        }
+        if (byInterruption) {
+            // Going on by itself without waiting: the user used a control here during the call, or joined during it.
+            return !paused ? OWN_RETURN : othersListening ? OWN_HOLD : OWN_HOLD_ALONE;
+        }
+        return OWN_TELL;
+    }
+
+    /** How far a phone that follows may be from the session before it catches up, and how close it gets then, in seconds. */
+    private static final double CATCH_UP_FROM = 0.12;
+    private static final double CATCH_UP_TO = 0.03;
+    private static final float CATCH_UP_RATE = 0.03f;
+
+    /**
+     * How fast a phone that follows plays, to get back to the others without a jump: a little faster when it is behind, a
+     * little slower when it is ahead. It keeps that one rate until it is with them, since each change might be heard.
+     *
+     * @param rate   its rate now
+     * @param drift  the session's position minus this phone's, in seconds
+     */
+    public static float catchUpRate(float rate, double drift) {
+        final double from = rate == 1f ? CATCH_UP_FROM : CATCH_UP_TO;
+        if (drift > from && rate >= 1f) {
+            return 1f + CATCH_UP_RATE;
+        }
+        if (drift < -from && rate <= 1f) {
+            return 1f - CATCH_UP_RATE;
+        }
+        return 1f;
     }
 
     public static final int ACTION_NONE = 0;

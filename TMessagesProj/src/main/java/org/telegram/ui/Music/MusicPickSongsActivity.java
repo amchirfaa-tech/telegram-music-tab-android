@@ -49,6 +49,7 @@ import org.telegram.ui.ActionBar.SimpleActionBarMenu;
 import org.telegram.ui.ActionBar.Theme;
 import org.telegram.ui.BasePermissionsActivity;
 import org.telegram.ui.Cells.TextInfoPrivacyCell;
+import org.telegram.ui.Components.Bulletin;
 import org.telegram.ui.Components.BulletinFactory;
 import org.telegram.ui.Components.FlickerLoadingView;
 import org.telegram.ui.Components.LayoutHelper;
@@ -67,7 +68,7 @@ import java.util.List;
  * {@code messages.searchGlobal}, people's chats only), from files on the phone, or, for a playlist, from Music itself.
  * Songs already in Music are marked; adding them again changes nothing.
  */
-public class MusicPickSongsActivity extends BaseFragment {
+public class MusicPickSongsActivity extends BaseFragment implements MusicLibrary.Listener {
 
     private static final int SOURCE_CHAT = 0;
     private static final int SOURCE_PHONE = 1;
@@ -159,11 +160,26 @@ public class MusicPickSongsActivity extends BaseFragment {
         dialogId = arguments.getLong("dialog_id");
         playlistId = arguments.getString("playlist_id");
         library = MusicLibrary.getInstance(currentAccount);
+        library.addListener(this);
+        // Messages show above the button.
+        Bulletin.addDelegate(this, new Bulletin.Delegate() {
+            @Override
+            public int getBottomOffset(int tag) {
+                if (buttonContainer == null) {
+                    return 0;
+                }
+                // The system's bar takes its part below the button.
+                final int inset = ((FrameLayout.LayoutParams) buttonContainer.getLayoutParams()).bottomMargin;
+                return inset + (buttonContainer.getVisibility() == View.VISIBLE ? dp(64) : 0);
+            }
+        });
         return super.onFragmentCreate();
     }
 
     @Override
     public void onFragmentDestroy() {
+        library.removeListener(this);
+        Bulletin.removeDelegate(this);
         if (requestId >= 0) {
             getConnectionsManager().cancelRequest(requestId, true);
         }
@@ -306,7 +322,7 @@ public class MusicPickSongsActivity extends BaseFragment {
         contentView.addView(emptyView, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, Gravity.CENTER, 24, 0, 24, 0));
 
         buttonContainer = new FrameLayout(context);
-        addButton = new ButtonWithCounterView(context, resourceProvider);
+        addButton = new ButtonWithCounterView(context, resourceProvider).setRound();
         addButton.setOnClickListener(v -> addSelected());
         buttonContainer.addView(addButton, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, 48, Gravity.BOTTOM, 16, 0, 16, 16));
         buttonContainer.setVisibility(View.GONE);
@@ -314,6 +330,21 @@ public class MusicPickSongsActivity extends BaseFragment {
 
         load();
         return fragmentView;
+    }
+
+    /** Covers read from the phone's files arrive while the list is open. */
+    @Override
+    public void onMusicLibraryChanged() {
+        if (listView == null || adapter == null) {
+            return;
+        }
+        for (int i = 0; i < listView.getChildCount(); i++) {
+            final RecyclerView.ViewHolder holder = listView.getChildViewHolder(listView.getChildAt(i));
+            final int position = holder.getAdapterPosition();
+            if (position >= 0 && position < shown.size()) {
+                adapter.onBindViewHolder(holder, position);
+            }
+        }
     }
 
     /** Day and night: rows take their colours when they are made, so they are made again. */
@@ -593,20 +624,12 @@ public class MusicPickSongsActivity extends BaseFragment {
     }
 
     private boolean isAlready(Entry entry) {
-        final String key = entry.track != null ? entry.track.key : MusicLibrary.keyFor(entry.messageObject);
-        if (key == null) {
-            return false;
-        }
         final MusicLibrary.Playlist playlist = library.getPlaylist(playlistId);
         if (playlist != null) {
-            for (MusicLibrary.Item item : playlist.items) {
-                if (item.trackKey.equals(key)) {
-                    return true;
-                }
-            }
-            return false;
+            return entry.track != null ? library.hasSong(playlist, entry.track) : library.hasSong(playlist, entry.messageObject);
         }
-        final MusicLibrary.Track track = library.getTrack(key);
+        final String key = entry.track != null ? entry.track.key : MusicLibrary.keyFor(entry.messageObject);
+        final MusicLibrary.Track track = key == null ? null : library.getTrack(key);
         return track != null && track.inLibrary;
     }
 
@@ -710,7 +733,7 @@ public class MusicPickSongsActivity extends BaseFragment {
                 // Who sent it, with their photo before the line.
                 line = LocaleController.formatString(R.string.MusicTabFromFriendLine, line, entry.fromName);
             }
-            cell.set(track, entry.messageObject, already ? LocaleController.formatString(R.string.MusicTabArtistInMusic, line) : line, entry.fromId, position < shown.size() - 1);
+            cell.set(track, entry.messageObject, already ? LocaleController.formatString(playlistId != null ? R.string.MusicTabArtistInPlaylist : R.string.MusicTabArtistInMusic, line) : line, entry.fromId, position < shown.size() - 1);
             cell.setChecked(selected.contains(entry), false);
             cell.setAlpha(already ? 0.5f : 1f);
         }

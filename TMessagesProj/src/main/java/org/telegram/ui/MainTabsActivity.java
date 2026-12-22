@@ -54,6 +54,7 @@ import org.telegram.messenger.R;
 import org.telegram.messenger.SharedConfig;
 import org.telegram.messenger.UserConfig;
 import org.telegram.messenger.UserObject;
+import org.telegram.messenger.music.MusicCloud;
 import org.telegram.tgnet.TLRPC;
 import org.telegram.ui.ActionBar.ActionBarMenuSubItem;
 import org.telegram.ui.ActionBar.BaseFragment;
@@ -1103,6 +1104,13 @@ public class MainTabsActivity extends ViewPagerActivity implements NotificationC
             checkContactsTabBadge();
         } else if (id == NotificationCenter.appConfigUpdated || id == NotificationCenter.currentUserPremiumStatusChanged || id == NotificationCenter.callTabsVisibleToggled) {
             checkOptionalTabs(); // news_feed changed (or Premium, for "premium"), or the user's Calls tab
+        } else if (id == NotificationCenter.needDeleteDialog) {
+            // Chats deletes a chat when the time to undo it is over, and that only runs on the screen: when the chat was
+            // opened from Music, Chats comes up, or nothing would seem to happen.
+            if (fragmentView != null && viewPager != null && !callsTabShown && viewPager.getCurrentPosition() == POSITION_CALLS_OR_MUSIC) {
+                viewPager.setPosition(positionChats());
+                selectTab(positionChats(), false);
+            }
         }
     }
 
@@ -1205,6 +1213,7 @@ public class MainTabsActivity extends ViewPagerActivity implements NotificationC
             .add(NotificationCenter.appConfigUpdated)
             .add(NotificationCenter.currentUserPremiumStatusChanged)
             .add(NotificationCenter.callTabsVisibleToggled)
+            .add(NotificationCenter.needDeleteDialog)
             .addGlobal(NotificationCenter.appUpdateAvailable)
             .addGlobal(NotificationCenter.appUpdateLoading)
             .addGlobal(NotificationCenter.needSetDayNightTheme);
@@ -1212,6 +1221,7 @@ public class MainTabsActivity extends ViewPagerActivity implements NotificationC
         // newsTabShown and callsTabShown are set in the constructor (Chats may already be placed); a change since then
         // goes through checkOptionalTabs(), which moves the pages with them
         checkOptionalTabs();
+        MusicCloud.resume(currentAccount);
 
         return super.onFragmentCreate();
     }

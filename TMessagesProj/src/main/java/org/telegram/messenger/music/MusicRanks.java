@@ -68,6 +68,46 @@ public final class MusicRanks {
         return midpoint(before == null ? "" : before, after);
     }
 
+    /** Whether a rank is one this class makes: only its digits, and no "0" at the end. */
+    public static boolean isValid(String rank) {
+        if (rank == null || rank.isEmpty() || rank.endsWith("0")) {
+            return false;
+        }
+        for (int i = 0; i < rank.length(); i++) {
+            if (DIGITS.indexOf(rank.charAt(i)) < 0) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /** {@code n} increasing ranks, short and evenly apart, for a list that is ranked afresh. */
+    public static List<String> even(int n) {
+        final int base = DIGITS.length();
+        // One digit more than needed to tell n items apart: room between neighbours for later moves.
+        int width = 2;
+        long space = (long) base * base;
+        while (space / base <= n) {
+            space *= base;
+            width++;
+        }
+        final ArrayList<String> out = new ArrayList<>(n);
+        for (int i = 1; i <= n; i++) {
+            long value = i * space / (n + 1);
+            final char[] digits = new char[width];
+            for (int k = width - 1; k >= 0; k--) {
+                digits[k] = DIGITS.charAt((int) (value % base));
+                value /= base;
+            }
+            int end = width;
+            while (digits[end - 1] == '0') {
+                end--;
+            }
+            out.add(new String(digits, 0, end));
+        }
+        return out;
+    }
+
     /** {@code n} increasing ranks after {@code prev} (null: the start of an empty list). */
     public static List<String> after(String prev, int n) {
         final ArrayList<String> out = new ArrayList<>(n);
@@ -88,12 +128,20 @@ public final class MusicRanks {
         return Integer.compare(byId, 0);
     }
 
-    /** The new rank for the item at {@code fromIndex} of {@code sorted} when it is dropped at {@code toIndex}. */
+    /**
+     * The new rank for the item at {@code fromIndex} of {@code sorted} when it is dropped at {@code toIndex}; null when
+     * there is no room between its new neighbours. Two items can hold the same rank: one is removed, another moves to
+     * the same place and gets the rank the first had, and undo brings the first back. The list is then ranked afresh.
+     */
     public static String forMove(List<? extends Ranked> sorted, int fromIndex, int toIndex) {
         final ArrayList<Ranked> rest = new ArrayList<>(sorted);
         rest.remove(fromIndex);
         final String before = toIndex - 1 >= 0 && toIndex - 1 < rest.size() ? rest.get(toIndex - 1).getRank() : null;
         final String after = toIndex >= 0 && toIndex < rest.size() ? rest.get(toIndex).getRank() : null;
+        if (before != null && !isValid(before) || after != null && !isValid(after)
+            || before != null && after != null && before.compareTo(after) >= 0) {
+            return null;
+        }
         return between(before, after);
     }
 }

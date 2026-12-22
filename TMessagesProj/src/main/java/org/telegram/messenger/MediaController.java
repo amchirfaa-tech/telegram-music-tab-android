@@ -75,6 +75,7 @@ import androidx.annotation.Nullable;
 import androidx.exifinterface.media.ExifInterface;
 
 import androidx.media3.common.C;
+import androidx.media3.common.PlaybackParameters;
 import androidx.media3.exoplayer.ExoPlayer;
 import androidx.media3.common.Player;
 import androidx.media3.extractor.jpeg.MotionPhotoDescription;
@@ -1201,6 +1202,16 @@ public class MediaController implements AudioManager.OnAudioFocusChangeListener,
     public MessagesController.SavedMusicList currentSavedMusicList;
     /** A Music tab playlist: played in its own order, top to bottom, without loading more music around it. */
     private boolean playlistInOrder;
+    /** Music tab, Listening Together: see {@link #setPlaylistTogether}. */
+    private boolean playlistTogether;
+    /** See {@link #setTogetherRate}. */
+    private float togetherRate = 1f;
+    /** Music tab: where the next song starts, in ms, and the one that is being opened now; 0 when that is not set. */
+    private long startAtMs;
+    private long startingAtMs;
+    /** See {@link #isPlayStateByInterruption}. */
+    private boolean playStateByInterruption;
+    private boolean resumingAfterInterruption;
     private ArrayList<MessageObject> playlist = new ArrayList<>();
     private HashMap<Integer, MessageObject> playlistMap = new HashMap<>();
     private ArrayList<MessageObject> shuffledPlaylist = new ArrayList<>();
@@ -1513,7 +1524,7 @@ public class MediaController implements AudioManager.OnAudioFocusChangeListener,
                         AndroidUtilities.runOnUIThread(() -> {
                             if (state == TelephonyManager.CALL_STATE_RINGING) {
                                 if (isPlayingMessage(playingMessageObject) && !isMessagePaused()) {
-                                    pauseMessage(playingMessageObject);
+                                    pauseByInterruption(playingMessageObject);
                                 } else if (isRecordingAudio()) {
                                     stopRecording(2, false, 0, false, 0);
                                 }
@@ -1575,7 +1586,7 @@ public class MediaController implements AudioManager.OnAudioFocusChangeListener,
         AndroidUtilities.runOnUIThread(() -> {
             if (focusChange == AudioManager.AUDIOFOCUS_LOSS) {
                 if (isPlayingMessage(getPlayingMessageObject()) && !isMessagePaused()) {
-                    pauseMessage(playingMessageObject);
+                    pauseByInterruption(playingMessageObject);
                 }
                 hasAudioFocus = 0;
                 audioFocus = AUDIO_NO_FOCUS_NO_DUCK;
@@ -1584,7 +1595,7 @@ public class MediaController implements AudioManager.OnAudioFocusChangeListener,
                 if (resumeAudioOnFocusGain) {
                     resumeAudioOnFocusGain = false;
                     if (isPlayingMessage(getPlayingMessageObject()) && isMessagePaused()) {
-                        playMessage(getPlayingMessageObject());
+                        resumeAfterInterruption(getPlayingMessageObject());
                     }
                 }
             } else if (focusChange == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK) {
@@ -1592,7 +1603,7 @@ public class MediaController implements AudioManager.OnAudioFocusChangeListener,
             } else if (focusChange == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) {
                 audioFocus = AUDIO_NO_FOCUS_NO_DUCK;
                 if (isPlayingMessage(getPlayingMessageObject()) && !isMessagePaused()) {
-                    pauseMessage(playingMessageObject);
+                    pauseByInterruption(playingMessageObject);
                     resumeAudioOnFocusGain = true;
                 }
             }
@@ -1726,6 +1737,8 @@ public class MediaController implements AudioManager.OnAudioFocusChangeListener,
     private void clearPlaylist() {
         currentSavedMusicList = null;
         playlistInOrder = false;
+        setTogetherRate(1f);
+        playlistTogether = false;
         playlist.clear();
         playlistMap.clear();
         shuffledPlaylist.clear();
@@ -2002,7 +2015,7 @@ public class MediaController implements AudioManager.OnAudioFocusChangeListener,
                 if(message != null && isPlayingMessage(message) && !isMessagePaused() && (message.isMusic() || message.isVoice())){
                     wasPlayingAudioBeforePause = true;
                 }
-                pauseMessage(message);
+                pauseByInterruption(message);
             }
         } else if (id == NotificationCenter.musicListLoaded) {
             if (currentSavedMusicList != null && args[0] == currentSavedMusicList) {
@@ -2514,6 +2527,7 @@ public class MediaController implements AudioManager.OnAudioFocusChangeListener,
 
             if (!CastSync.isActive() && audioPlayer.isPlaying() && playingMessageObject != null && !playingMessageObject.isVoice()) {
                 VideoPlayer playerFinal = audioPlayer;
+                playerFinal.setFadingOut();
                 ValueAnimator valueAnimator = ValueAnimator.ofFloat(audioVolume, 0);
                 valueAnimator.addUpdateListener(valueAnimator1 -> {
                     float volume;
@@ -2660,6 +2674,7 @@ public class MediaController implements AudioManager.OnAudioFocusChangeListener,
                 long duration = audioPlayer.getDuration();
                 if (duration == C.TIME_UNSET) {
                     seekToProgressPending = progress;
+                    startingAtMs = 0;
                 } else {
                     playingMessageObject.audioProgress = progress;
                     int seekTo = (int) (duration * progress);
@@ -2695,6 +2710,11 @@ public class MediaController implements AudioManager.OnAudioFocusChangeListener,
                 duration = audioPlayer.getDuration();
                 if (duration != C.TIME_UNSET) {
                     playingMessageObject.audioProgress = Utilities.clamp01((float) progressMs / duration);
+                }
+                if (playlistInOrder) {
+                    // The song may still be loading: this is where it starts now, not where it was going to.
+                    seekToProgressPending = 0;
+                    startingAtMs = 0;
                 }
                 audioPlayer.seekTo(progressMs);
                 lastProgress = progressMs;
@@ -2949,8 +2969,12 @@ public class MediaController implements AudioManager.OnAudioFocusChangeListener,
      * Music tab: plays {@code ordered} top to bottom, the way the playlist shows it, and loops at the end like a party
      * queue. Unlike {@link #setPlaylist}, the songs keep their order (they come from many chats) and no more music is
      * loaded from their chats. The current song goes on without a restart when it is already playing.
+     *
+     * @param together  see {@link #setPlaylistTogether}
+     * @param startMs   where {@code current} starts, together with its {@code forceSeekTo}: that is a share of the song's
+     *                  length, which misses by the rounding of the length in the song's tags
      */
-    public boolean setPlaylistInOrder(ArrayList<MessageObject> ordered, MessageObject current) {
+    public boolean setPlaylistInOrder(ArrayList<MessageObject> ordered, MessageObject current, boolean together, long startMs) {
         if (ordered == null || current == null) {
             return false;
         }
@@ -2961,14 +2985,76 @@ public class MediaController implements AudioManager.OnAudioFocusChangeListener,
         if (!(playlistInOrder && playingMessageObject != null && isSamePlayingMessage(current))) {
             playMusicAgain = !playlist.isEmpty();
         }
+        if (playlistInOrder && playingMessageObject != null && !isSamePlayingMessage(current)) {
+            playingMessageObject.resetPlayingProgress();
+        }
+        final boolean wasTogether = playlistTogether;
         clearPlaylist();
         playlistInOrder = true;
+        playlistTogether = wasTogether;
+        setPlaylistTogether(together);
         forceLoopCurrentPlaylist = true;
+        forgetProgress(ordered);
         playlist.addAll(ordered);
         // Always in the playlist's own order, whatever the shuffle and order settings of the app's player: in Listening
         // Together every phone must pick the same next song.
         currentPlaylistNum = index;
-        return playMessage(current);
+        startAtMs = startMs;
+        try {
+            return playMessage(current);
+        } finally {
+            startAtMs = 0;
+        }
+    }
+
+    /**
+     * A song remembers the point where it was left, and goes on from there the next time it plays. In a list that plays in
+     * its own order every song starts at its beginning, as it does on the phones of the others in Listening Together.
+     */
+    private void forgetProgress(ArrayList<MessageObject> songs) {
+        for (int i = 0, n = songs.size(); i < n; i++) {
+            final MessageObject song = songs.get(i);
+            if (!isSamePlayingMessage(song)) {
+                song.resetPlayingProgress();
+            }
+        }
+    }
+
+    /**
+     * Music tab: whether the playlist that is playing is heard together with others. Everyone must hear the same point of
+     * the same song then, so a long recording starts at its beginning, not where this phone last stopped it, and plays at
+     * normal speed. The user's own place and speed come back when they listen alone.
+     */
+    public void setPlaylistTogether(boolean together) {
+        together &= playlistInOrder;
+        if (playlistTogether == together) {
+            return;
+        }
+        setTogetherRate(1f);
+        playlistTogether = together;
+        if (audioPlayer != null && playingMessageObject != null && playingMessageObject.isMusic() && Math.abs(currentMusicPlaybackSpeed - 1.0f) > 0.001f) {
+            final boolean ownSpeed = !together && playingMessageObject.getDuration() >= 10 * 60;
+            audioPlayer.setPlaybackSpeed(ownSpeed ? Math.round(currentMusicPlaybackSpeed * 10f) / 10f : 1f);
+        }
+        NotificationCenter.getGlobalInstance().postNotificationName(NotificationCenter.messagePlayingSpeedChanged);
+    }
+
+    /**
+     * Music tab, Listening Together: a phone that is a moment behind the others plays a little faster until it is with
+     * them, one that is ahead a little slower. The pitch stays the same, and so does the user's own speed.
+     */
+    public void setTogetherRate(float rate) {
+        if (togetherRate == rate || !playlistTogether) {
+            return;
+        }
+        togetherRate = rate;
+        if (audioPlayer != null && audioPlayer.player != null) {
+            audioPlayer.player.setPlaybackParameters(new PlaybackParameters(rate));
+        }
+    }
+
+    public float getTogetherRate() {
+        return togetherRate;
     }
 
     /**
@@ -2989,6 +3075,7 @@ public class MediaController implements AudioManager.OnAudioFocusChangeListener,
                 }
             }
         }
+        forgetProgress(ordered);
         playlist.clear();
         playlist.addAll(ordered);
         if (index >= 0) {
@@ -3002,6 +3089,10 @@ public class MediaController implements AudioManager.OnAudioFocusChangeListener,
 
     public boolean isPlaylistInOrder() {
         return playlistInOrder;
+    }
+
+    public boolean isPlaylistTogether() {
+        return playlistTogether;
     }
 
     private void sortPlaylist() {
@@ -3114,11 +3205,29 @@ public class MediaController implements AudioManager.OnAudioFocusChangeListener,
         if (currentPlaylistNum < 0 || currentPlaylistNum >= currentPlayList.size()) {
             return;
         }
+        if (startAgain(currentPlayList.get(currentPlaylistNum))) {
+            return;
+        }
         if (playingMessageObject != null) {
             playingMessageObject.resetPlayingProgress();
         }
         playMusicAgain = true;
         playMessage(currentPlayList.get(currentPlaylistNum));
+    }
+
+    /**
+     * In a list that plays in its own order, round and round, the song that comes next can be the one that plays: the only
+     * one in it, or the only one on this phone while it's offline. It starts again then. {@link #playMessage} alone would
+     * leave it where it is: at its end, silent.
+     */
+    private boolean startAgain(MessageObject song) {
+        if (!playlistInOrder || !isSamePlayingMessage(song)) {
+            return false;
+        }
+        cleanupPlayer(false, false);
+        song.resetPlayingProgress();
+        playMessage(song);
+        return true;
     }
 
     public void playPreviousMessage() {
@@ -3133,8 +3242,12 @@ public class MediaController implements AudioManager.OnAudioFocusChangeListener,
         }
 
         traversePlaylist(currentPlayList, isPlaylistOrderReversed() ? -1 : 1);
-        if (currentPlaylistNum >= currentPlayList.size()) {
+        if (currentPlaylistNum >= currentPlayList.size() || startAgain(currentPlayList.get(currentPlaylistNum))) {
             return;
+        }
+        if (playlistInOrder && playingMessageObject != null) {
+            // It starts at its beginning when its turn comes again: see forgetProgress.
+            playingMessageObject.resetPlayingProgress();
         }
         playMusicAgain = true;
         playMessage(currentPlayList.get(currentPlaylistNum));
@@ -3458,6 +3571,10 @@ public class MediaController implements AudioManager.OnAudioFocusChangeListener,
     }
 
     public void setPlaybackSpeed(boolean music, float speed) {
+        if (music && playlistTogether) {
+            // One phone at another speed would drift away from everyone else's.
+            return;
+        }
         if (music) {
             if (currentMusicPlaybackSpeed >= 6 && speed == 1f && playingMessageObject != null) {
                 audioPlayer.pause();
@@ -3498,7 +3615,7 @@ public class MediaController implements AudioManager.OnAudioFocusChangeListener,
     }
 
     public float getPlaybackSpeed(boolean music) {
-        return music ? currentMusicPlaybackSpeed : currentPlaybackSpeed;
+        return music ? (playlistTogether ? 1f : currentMusicPlaybackSpeed) : currentPlaybackSpeed;
     }
 
     public float getFastPlaybackSpeed(boolean music) {
@@ -3827,6 +3944,7 @@ public class MediaController implements AudioManager.OnAudioFocusChangeListener,
             FileLoader.getInstance(messageObject.currentAccount).loadFile(messageObject.getDocument(), messageObject, FileLoader.PRIORITY_LOW, messageObject.shouldEncryptPhotoOrVideo() ? 2 : 0);
             downloadingCurrentMessage = true;
             isPaused = false;
+            playStateByInterruption = false;
             lastProgress = 0;
             audioInfo = null;
             playingMessageObject = messageObject;
@@ -3976,6 +4094,8 @@ public class MediaController implements AudioManager.OnAudioFocusChangeListener,
             closeRoundPip();
             try {
                 audioPlayer = new VideoPlayer();
+                togetherRate = 1f;
+                startingAtMs = startAtMs;
                 int tag = ++playerNum;
                 audioPlayer.setDelegate(new VideoPlayer.VideoPlayerDelegate() {
                     @Override
@@ -3995,7 +4115,8 @@ public class MediaController implements AudioManager.OnAudioFocusChangeListener,
                                 }
                             }
                         } else if (audioPlayer != null && seekToProgressPending != 0 && (playbackState == ExoPlayer.STATE_READY || playbackState == ExoPlayer.STATE_IDLE)) {
-                            int seekTo = (int) (audioPlayer.getDuration() * seekToProgressPending);
+                            int seekTo = startingAtMs > 0 ? (int) startingAtMs : (int) (audioPlayer.getDuration() * seekToProgressPending);
+                            startingAtMs = 0;
                             audioPlayer.seekTo(seekTo);
                             lastProgress = seekTo;
                             seekToProgressPending = 0;
@@ -4078,12 +4199,12 @@ public class MediaController implements AudioManager.OnAudioFocusChangeListener,
                     String name = messageObject.getFileName();
                     if (!TextUtils.isEmpty(name) && messageObject.getDuration() >= 10 * 60) {
                         SharedPreferences preferences = ApplicationLoader.applicationContext.getSharedPreferences("media_saved_pos", Activity.MODE_PRIVATE);
-                        float pos = preferences.getFloat(name, -1);
+                        float pos = playlistTogether ? -1 : preferences.getFloat(name, -1);
                         if (pos > 0 && pos < 0.999f) {
                             messageObject.audioProgress = seekToProgressPending = pos;
                         }
                         shouldSavePositionForCurrentAudio = name;
-                        if (Math.abs(currentMusicPlaybackSpeed - 1.0f) > 0.001f) {
+                        if (!playlistTogether && Math.abs(currentMusicPlaybackSpeed - 1.0f) > 0.001f) {
                             audioPlayer.setPlaybackSpeed(Math.round(currentMusicPlaybackSpeed * 10f) / 10f);
                         }
                     }
@@ -4152,6 +4273,7 @@ public class MediaController implements AudioManager.OnAudioFocusChangeListener,
         setPlayerVolume();
 
         isPaused = false;
+        playStateByInterruption = false;
         lastProgress = 0;
         playingMessageObject = messageObject;
         if (!SharedConfig.enabledRaiseTo(true)) {
@@ -4405,9 +4527,32 @@ public class MediaController implements AudioManager.OnAudioFocusChangeListener,
     public void tryResumePausedAudio() {
         MessageObject message = getPlayingMessageObject();
         if (message!= null && isMessagePaused() && wasPlayingAudioBeforePause && (message.isVoice() || message.isMusic())) {
-            playMessage(message);
+            resumeAfterInterruption(message);
         }
         wasPlayingAudioBeforePause = false;
+    }
+
+    /**
+     * Whether playback stopped or went on by itself, not because the user paused or played it: a call, headphones pulled
+     * out or another sound paused it, or that ended. Listening Together tells the two apart, so one person's call does not
+     * pause the music for everyone.
+     */
+    public boolean isPlayStateByInterruption() {
+        return playStateByInterruption;
+    }
+
+    /** Pauses for something other than the user's wish to pause: see {@link #isPlayStateByInterruption}. */
+    public boolean pauseByInterruption(MessageObject messageObject) {
+        return pauseMessage(messageObject, true, true);
+    }
+
+    private void resumeAfterInterruption(MessageObject messageObject) {
+        resumingAfterInterruption = true;
+        try {
+            playMessage(messageObject);
+        } finally {
+            resumingAfterInterruption = false;
+        }
     }
 
     public boolean pauseMessage(MessageObject messageObject) {
@@ -4415,6 +4560,10 @@ public class MediaController implements AudioManager.OnAudioFocusChangeListener,
     }
 
     public boolean pauseMessage(MessageObject messageObject, boolean smoothFade) {
+        return pauseMessage(messageObject, smoothFade, false);
+    }
+
+    private boolean pauseMessage(MessageObject messageObject, boolean smoothFade, boolean interruption) {
         if (audioPlayer == null && videoPlayer == null || messageObject == null || playingMessageObject == null || !isSamePlayingMessage(messageObject)) {
             return false;
         }
@@ -4443,6 +4592,9 @@ public class MediaController implements AudioManager.OnAudioFocusChangeListener,
                 }
             } else if (videoPlayer != null) {
                 videoPlayer.pause();
+            }
+            if (!isPaused) {
+                playStateByInterruption = interruption;
             }
             isPaused = true;
             NotificationCenter.getInstance(playingMessageObject.currentAccount).postNotificationName(NotificationCenter.messagePlayingPlayStateChanged, playingMessageObject.getId());
@@ -4494,6 +4646,7 @@ public class MediaController implements AudioManager.OnAudioFocusChangeListener,
             }
             checkAudioFocus(messageObject);
             isPaused = false;
+            playStateByInterruption = resumingAfterInterruption;
             NotificationCenter.getInstance(playingMessageObject.currentAccount).postNotificationName(NotificationCenter.messagePlayingPlayStateChanged, playingMessageObject.getId());
 
             try {

@@ -11,12 +11,6 @@ import static org.telegram.messenger.LocaleController.getString;
 import android.animation.ValueAnimator;
 import android.annotation.SuppressLint;
 import android.content.Context;
-import android.graphics.Canvas;
-import android.graphics.LinearGradient;
-import android.graphics.Paint;
-import android.graphics.RadialGradient;
-import android.graphics.RectF;
-import android.graphics.Shader;
 import android.os.Bundle;
 import android.text.InputType;
 import android.text.TextUtils;
@@ -39,15 +33,15 @@ import androidx.recyclerview.widget.RecyclerView;
 import org.telegram.messenger.AndroidUtilities;
 import org.telegram.messenger.ChatObject;
 import org.telegram.messenger.DialogObject;
-import org.telegram.messenger.LiteMode;
 import org.telegram.messenger.LocaleController;
-import org.telegram.messenger.MessageObject;
+import org.telegram.messenger.NotificationCenter;
 import org.telegram.messenger.R;
 import org.telegram.messenger.UserConfig;
 import org.telegram.messenger.music.MusicLibrary;
 import org.telegram.messenger.music.MusicPlayer;
 import org.telegram.messenger.music.MusicCloud;
 import org.telegram.messenger.music.MusicSync;
+import org.telegram.tgnet.ConnectionsManager;
 import org.telegram.tgnet.TLObject;
 import org.telegram.tgnet.TLRPC;
 import org.telegram.ui.ActionBar.ActionBar;
@@ -56,9 +50,9 @@ import org.telegram.ui.ActionBar.ActionBarMenuItem;
 import org.telegram.ui.ActionBar.ActionBarMenuSubItem;
 import org.telegram.ui.ActionBar.AlertDialog;
 import org.telegram.ui.ActionBar.BaseFragment;
+import org.telegram.ui.ActionBar.EdgeToEdgeSupportMode;
 import org.telegram.ui.ActionBar.Theme;
 import org.telegram.ui.ChatActivity;
-import org.telegram.ui.Components.BackupImageView;
 import org.telegram.ui.Components.BulletinFactory;
 import org.telegram.ui.Components.EditTextBoldCursor;
 import org.telegram.ui.Components.ItemOptions;
@@ -75,17 +69,20 @@ import java.util.HashSet;
 import java.util.List;
 
 /**
- * A playlist: the player on top (the stage, the only loud surface, coloured by the song's cover, with members floating
- * around it) and the tracklist below (tap to play, drag to reorder). The tracklist starts at half height and rises over
- * the player as the songs are scrolled or its handle is dragged, so a long playlist gets the screen when it needs it.
- * Playback is the app's own MediaController, so the music goes on in chats, in the background and in the notification.
+ * A playlist: the player on top (the stage, the only loud surface: the song's cover fills it, with members floating on
+ * it) and the tracklist below (tap to play, drag to reorder). The tracklist starts at half height and rises over the
+ * player as the songs are scrolled or its handle is dragged, so a long playlist gets the screen when it needs it. On a
+ * phone held sideways the two stand side by side. Playback is the app's own MediaController, so the music goes on in
+ * chats, in the background and in the notification.
  */
-public class MusicPlaylistActivity extends BaseFragment implements MusicLibrary.Listener, MusicPlayer.Listener, MusicCloud.Listener {
+public class MusicPlaylistActivity extends BaseFragment implements MusicLibrary.Listener, MusicPlayer.Listener, MusicCloud.Listener, NotificationCenter.NotificationCenterDelegate {
 
     private static final int MENU_RENAME = 1;
     private static final int MENU_SHARE_TO_GROUP = 2;
     private static final int MENU_OPEN_GROUP = 3;
     private static final int MENU_DELETE = 8;
+    /** Telegram cuts a message after two lines; one that says what to do has to be readable to its end. */
+    static final int MESSAGE_LINES = 5;
 
     public static MusicPlaylistActivity of(String playlistId, boolean join) {
         final Bundle args = new Bundle();
@@ -112,6 +109,9 @@ public class MusicPlaylistActivity extends BaseFragment implements MusicLibrary.
     private TrackAdapter adapter;
     private ItemTouchHelper touchHelper;
     private final ArrayList<MusicLibrary.Item> items = new ArrayList<>();
+    /** What the system keeps for itself at the edges: the navigation bar, a camera's cutout when held sideways. */
+    private int leftInset;
+    private int rightInset;
     private int bottomInset;
 
     /** How far the tracklist has risen over the stage: 0 at rest under the controls, 1 just under the pills. */
@@ -143,6 +143,7 @@ public class MusicPlaylistActivity extends BaseFragment implements MusicLibrary.
         library.addListener(this);
         player.addListener(this);
         cloud.addListener(this);
+        getNotificationCenter().addObserver(this, NotificationCenter.needDeleteDialog);
         cloud.refresh(playlist, true);
         return super.onFragmentCreate();
     }
@@ -152,13 +153,39 @@ public class MusicPlaylistActivity extends BaseFragment implements MusicLibrary.
         library.removeListener(this);
         player.removeListener(this);
         cloud.removeListener(this);
+        getNotificationCenter().removeObserver(this, NotificationCenter.needDeleteDialog);
         cancelSheetAnimation();
+        MusicStageArt.release();
         super.onFragmentDestroy();
+    }
+
+    @Override
+    public void didReceivedNotification(int id, int account, Object... args) {
+        if (id == NotificationCenter.needDeleteDialog && playlist != null && playlist.isShared() && (Long) args[0] == -playlist.chatId) {
+            // The user deletes the playlist's group, or leaves it, in its chat opened from here. Telegram does that in
+            // Chats, once the time to undo it is over: see MainTabsActivity.
+            closeScreen();
+        }
+    }
+
+    /** Leaves this screen, also when another one is on top of it: finishFragment() would close that one. */
+    private void closeScreen() {
+        if (isLastFragment()) {
+            finishFragment();
+        } else {
+            removeSelfFromStack();
+        }
     }
 
     @Override
     public boolean isSupportEdgeToEdge() {
         return true;
+    }
+
+    /** The cover reaches every edge, also beside a camera's cutout. */
+    @Override
+    public EdgeToEdgeSupportMode getEdgeToEdgeSupportMode() {
+        return EdgeToEdgeSupportMode.FULL;
     }
 
     @Override
@@ -205,11 +232,30 @@ public class MusicPlaylistActivity extends BaseFragment implements MusicLibrary.
         });
 
         final FrameLayout root = new FrameLayout(context) {
+            private int panelLeft;
+
             @Override
             protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
                 final int w = MeasureSpec.getSize(widthMeasureSpec);
                 final int h = MeasureSpec.getSize(heightMeasureSpec);
-                final int stageH = Math.max(h / 2, Math.min(dp(420), h - dp(240)));
+                if (w > h && h < dp(480) && w - leftInset - rightInset >= dp(500)) {
+                    // A phone held sideways: one above the other, neither would have room.
+                    stage.fit(true, w, h);
+                    stage.measure(MeasureSpec.makeMeasureSpec(w, MeasureSpec.EXACTLY), MeasureSpec.makeMeasureSpec(h, MeasureSpec.EXACTLY));
+                    panelLeft = stage.columnEnd(w);
+                    panel.setPadding(0, 0, 0, 0);
+                    panel.measure(MeasureSpec.makeMeasureSpec(w - panelLeft - Math.max(rightInset, dp(8)), MeasureSpec.EXACTLY),
+                        MeasureSpec.makeMeasureSpec(h - (actionBar.getMeasuredHeight() - ActionBar.getCurrentActionBarHeight()) - dp(8), MeasureSpec.EXACTLY));
+                    sheetRange = 0;
+                    setMeasuredDimension(w, h);
+                    return;
+                }
+                panelLeft = 0;
+                panel.setPadding(leftInset, 0, rightInset, 0);
+                // A little over half for the player; the tracklist's header stays in view on the lowest window.
+                final int most = h - dp(64 - 22) - bottomInset;
+                stage.fit(false, w, most);
+                final int stageH = Math.min(most, Math.max(stage.minHeight(), Math.max(Math.round(h * 0.56f), Math.min(dp(420), h - dp(240)))));
                 stage.measure(MeasureSpec.makeMeasureSpec(w, MeasureSpec.EXACTLY), MeasureSpec.makeMeasureSpec(stageH, MeasureSpec.EXACTLY));
                 final int restTop = stageH - dp(22);
                 // It rises only as far as its songs need, so a short playlist stays put; and a screen reader moves
@@ -230,7 +276,7 @@ public class MusicPlaylistActivity extends BaseFragment implements MusicLibrary.
             protected void onLayout(boolean changed, int l, int t, int r, int b) {
                 stage.layout(0, 0, stage.getMeasuredWidth(), stage.getMeasuredHeight());
                 final int top = (b - t) - panel.getMeasuredHeight();
-                panel.layout(0, top, panel.getMeasuredWidth(), top + panel.getMeasuredHeight());
+                panel.layout(panelLeft, top, panelLeft + panel.getMeasuredWidth(), top + panel.getMeasuredHeight());
                 applySheet();
             }
 
@@ -320,7 +366,7 @@ public class MusicPlaylistActivity extends BaseFragment implements MusicLibrary.
         miniPlay.addView(miniPlayIcon, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.MATCH_PARENT));
         miniPlay.setOnClickListener(v -> player.togglePlayPause());
         miniPlay.setVisibility(View.GONE);
-        headerActions.addView(miniPlay, LayoutHelper.createLinear(34, 34, 0, 0, 8, 0));
+        headerActions.addView(miniPlay, LayoutHelper.createLinear(48, 48, 0, 0, 1, 0));
 
         addSongs = new TextView(context);
         addSongs.setText(getString(R.string.MusicTabAddSongs));
@@ -334,11 +380,11 @@ public class MusicPlaylistActivity extends BaseFragment implements MusicLibrary.
         addSongsIcon.setBounds(0, 0, dp(20), dp(20));
         addSongs.setCompoundDrawables(addSongsIcon, null, null, null);
         addSongs.setCompoundDrawablePadding(dp(4));
-        addSongs.setBackground(Theme.createSimpleSelectorRoundRectDrawable(dp(16), Theme.multAlpha(getThemedColor(Theme.key_featuredStickers_addButton), 0.1f), Theme.multAlpha(getThemedColor(Theme.key_featuredStickers_addButton), 0.25f)));
         addSongs.setOnClickListener(v -> MusicAddSheet.show(this, playlist));
-        headerActions.addView(addSongs, LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, 34));
-        panel.addView(headerActions, LayoutHelper.createFrame(LayoutHelper.WRAP_CONTENT, 34, Gravity.TOP | Gravity.RIGHT, 0, 21, 14, 0));
-        applyMiniPlayColors();
+        // They look 34 dp tall and take touches on 48.
+        headerActions.addView(addSongs, LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, 48));
+        panel.addView(headerActions, LayoutHelper.createFrame(LayoutHelper.WRAP_CONTENT, 48, Gravity.TOP | Gravity.RIGHT, 0, 14, 14, 0));
+        applyHeaderButtonColors();
 
         listView = new RecyclerListView(context, resourceProvider);
         listView.setLayoutManager(new LinearLayoutManager(context));
@@ -381,6 +427,9 @@ public class MusicPlaylistActivity extends BaseFragment implements MusicLibrary.
             sheetProgress = 0f;
         }
         panel.setTranslationY((1f - sheetProgress) * sheetRange);
+        if (stage != null) {
+            stage.art.setDim(sheetProgress);
+        }
         if (grabber != null) {
             // The grabber shows only when the list can actually be pulled up.
             grabber.setVisibility(sheetRange > 0 ? View.VISIBLE : View.INVISIBLE);
@@ -512,20 +561,30 @@ public class MusicPlaylistActivity extends BaseFragment implements MusicLibrary.
         }
     }
 
-    private void applyMiniPlayColors() {
+    private void applyHeaderButtonColors() {
         if (miniPlay == null) {
             return;
         }
         final int accent = getThemedColor(Theme.key_featuredStickers_addButton);
-        miniPlay.setBackground(Theme.createSimpleSelectorCircleDrawable(dp(34), Theme.multAlpha(accent, 0.1f), Theme.multAlpha(accent, 0.25f)));
+        final int fill = Theme.multAlpha(accent, 0.1f);
+        final int pressed = Theme.multAlpha(accent, 0.25f);
+        final int edge = dp(7);
+        miniPlay.setBackground(new android.graphics.drawable.InsetDrawable(Theme.createSimpleSelectorRoundRectDrawable(dp(17), fill, pressed), edge, edge, edge, edge));
         miniPlayIcon.setColorFilter(getThemedColor(Theme.key_windowBackgroundWhiteBlueText4));
+        addSongs.setBackground(new android.graphics.drawable.InsetDrawable(Theme.createSimpleSelectorRoundRectDrawable(dp(17), fill, pressed), 0, edge, 0, edge));
+        addSongs.setPadding(dp(14), 0, dp(14), 0);
     }
 
     @Override
     public void onInsets(int left, int top, int right, int bottom) {
+        leftInset = left;
+        rightInset = right;
         bottomInset = bottom;
         if (listView != null) {
             listView.setPadding(0, 0, 0, bottom + dp(12));
+        }
+        if (fragmentView != null) {
+            fragmentView.requestLayout();
         }
     }
 
@@ -544,7 +603,7 @@ public class MusicPlaylistActivity extends BaseFragment implements MusicLibrary.
         actionBar.setItemsColor(0xFFFFFFFF, false);
         actionBar.setItemsBackgroundColor(0x33FFFFFF, false);
         actionBar.setTitleColor(0xFFFFFFFF);
-        actionBar.setSubtitleColor(0xB3FFFFFF);
+        actionBar.setSubtitleColor(0xD9FFFFFF);
     }
 
     /** Day and night: the stage is dark in both, the tracklist panel follows the theme. */
@@ -558,14 +617,12 @@ public class MusicPlaylistActivity extends BaseFragment implements MusicLibrary.
             return;
         }
         panel.setBackground(Theme.createRoundRectDrawable(dp(26), dp(26), 0, 0, getThemedColor(Theme.key_windowBackgroundWhite)));
-        applyMiniPlayColors();
+        applyHeaderButtonColors();
         grabber.setBackground(Theme.createRoundRectDrawable(dp(2), Theme.multAlpha(getThemedColor(Theme.key_windowBackgroundWhiteGrayText), 0.35f)));
         panelTitle.setTextColor(getThemedColor(Theme.key_windowBackgroundWhiteBlackText));
         final int accentText = getThemedColor(Theme.key_windowBackgroundWhiteBlueText4);
-        final int accent = getThemedColor(Theme.key_featuredStickers_addButton);
         addSongs.setTextColor(accentText);
         addSongsIcon.setColorFilter(new android.graphics.PorterDuffColorFilter(accentText, android.graphics.PorterDuff.Mode.SRC_IN));
-        addSongs.setBackground(Theme.createSimpleSelectorRoundRectDrawable(dp(16), Theme.multAlpha(accent, 0.1f), Theme.multAlpha(accent, 0.25f)));
         listView.getRecycledViewPool().clear();
         listView.setAdapter(null);
         listView.setAdapter(adapter);
@@ -595,7 +652,7 @@ public class MusicPlaylistActivity extends BaseFragment implements MusicLibrary.
                 ? getString(R.string.MusicTabNoSongsYet)
                 : LocaleController.formatPluralString("MusicTabSongsCount", tracks.size()) + ", " + MusicLibrary.formatTotal(library.totalDuration(tracks)));
         }
-        actionBar.setTitle(playlist.emoji + " " + playlist.title);
+        actionBar.setTitle(MusicArt.titleOf(playlist));
         actionBar.setSubtitle(membersLine());
         if (stage != null) {
             stage.update(animated);
@@ -617,7 +674,7 @@ public class MusicPlaylistActivity extends BaseFragment implements MusicLibrary.
     @Override
     public void onMusicLibraryChanged() {
         if (library.getPlaylist(playlistId) == null) {
-            finishFragment();
+            closeScreen();
             return;
         }
         updateAll(true);
@@ -631,17 +688,20 @@ public class MusicPlaylistActivity extends BaseFragment implements MusicLibrary.
         applySheet();
         actionBar.setSubtitle(membersLine());
         if (listView != null) {
-            final MusicLibrary.Track current = player.currentTrack();
-            final boolean active = isActive();
+            final MusicLibrary.Item current = currentItem();
             for (int i = 0; i < listView.getChildCount(); i++) {
                 final View child = listView.getChildAt(i);
                 final int position = listView.getChildAdapterPosition(child);
                 if (child instanceof MusicTrackCell && position >= 0 && position < items.size()) {
-                    final MusicLibrary.Track track = library.getTrack(items.get(position).trackKey);
-                    ((MusicTrackCell) child).setCurrent(active && track == current, player.isPlaying());
+                    ((MusicTrackCell) child).setCurrent(items.get(position) == current, player.isPlaying());
                 }
             }
         }
+    }
+
+    /** The song of this playlist playing now, if it is this playlist that plays. */
+    private MusicLibrary.Item currentItem() {
+        return isActive() ? player.currentItem(playlist) : null;
     }
 
     @Override
@@ -714,9 +774,9 @@ public class MusicPlaylistActivity extends BaseFragment implements MusicLibrary.
         }
         shownVersions = key;
         final String text = !older.isEmpty()
-            ? LocaleController.formatString(older.size() == 1 ? R.string.MusicTabOlderAppOne : R.string.MusicTabOlderAppMany, MusicFormat.joinNames(older))
+            ? LocaleController.formatString(R.string.MusicTabOlderApp, MusicFormat.joinNames(older))
             : getString(R.string.MusicTabNewerApp);
-        BulletinFactory.of(this).createSimpleBulletin(R.raw.info, text).setDuration(org.telegram.ui.Components.Bulletin.DURATION_PROLONG).show();
+        BulletinFactory.of(this).createSimpleBulletin(R.raw.info, text, MESSAGE_LINES).setDuration(org.telegram.ui.Components.Bulletin.DURATION_PROLONG).show();
     }
 
     private long shownControllerId;
@@ -758,7 +818,7 @@ public class MusicPlaylistActivity extends BaseFragment implements MusicLibrary.
     @Override
     public void onCloudError(MusicLibrary.Playlist p, String text) {
         if (isThis(p) && text != null) {
-            BulletinFactory.of(this).createSimpleBulletin(R.raw.error, text).show();
+            BulletinFactory.of(this).createSimpleBulletin(R.raw.error, text, MESSAGE_LINES).show();
         }
     }
 
@@ -779,12 +839,16 @@ public class MusicPlaylistActivity extends BaseFragment implements MusicLibrary.
         if (position < 0 || position >= items.size()) {
             return;
         }
-        final MusicLibrary.Track track = library.getTrack(items.get(position).trackKey);
+        final MusicLibrary.Item item = items.get(position);
+        final MusicLibrary.Track track = library.getTrack(item.trackKey);
         if (track == null) {
             return;
         }
-        if (isActive() && player.currentTrack() == track) {
+        if (item == currentItem()) {
             player.togglePlayPause();
+        } else if (cloud.inSession(playlist) && !item.isPosted()) {
+            // The others don't have it, so there is nothing to hear together.
+            BulletinFactory.of(this).createSimpleBulletin(R.raw.info, getString(R.string.MusicTabNotInGroupYet), MESSAGE_LINES).show();
         } else {
             player.playPlaylist(playlist, track, 0);
         }
@@ -801,9 +865,18 @@ public class MusicPlaylistActivity extends BaseFragment implements MusicLibrary.
             // The group is still being read: join once its session is known, not start a second one.
             pendingJoin = true;
             cloud.refresh(playlist, false);
+            stage.update(true);
+            if (getConnectionsManager().getConnectionState() == ConnectionsManager.ConnectionStateWaitingForNetwork) {
+                BulletinFactory.of(this).createSimpleBulletin(R.raw.info, getString(R.string.WaitingForNetwork)).show();
+            }
             return;
         }
         pendingJoin = false;
+        if (library.sessionTracks(playlist).isEmpty() && !playlist.items.isEmpty()) {
+            // Nothing is in the group yet for the others to hear.
+            BulletinFactory.of(this).createSimpleBulletin(R.raw.info, getString(playlist.isPosting() ? R.string.MusicTabStillPosting : R.string.MusicTabNotInGroupYet), MESSAGE_LINES).show();
+            return;
+        }
         final MusicCloud.Session followed = player.join(playlist);
         if (followed != null) {
             final ArrayList<Long> others = new ArrayList<>();
@@ -819,6 +892,7 @@ public class MusicPlaylistActivity extends BaseFragment implements MusicLibrary.
     }
 
     private void playOnMyOwn() {
+        pendingJoin = false;
         player.leave(playlist);
         player.playPlaylist(playlist, null, 0);
     }
@@ -827,7 +901,10 @@ public class MusicPlaylistActivity extends BaseFragment implements MusicLibrary.
         if (!playlist.isShared()) {
             return;
         }
-        if (player.isTogether(playlist)) {
+        if (pendingJoin) {
+            pendingJoin = false;
+            stage.update(true);
+        } else if (player.isTogether(playlist)) {
             player.leave(playlist);
             BulletinFactory.of(this).createSimpleBulletin(R.raw.info, getString(R.string.MusicTabNowOnYourOwn)).show();
         } else {
@@ -892,10 +969,8 @@ public class MusicPlaylistActivity extends BaseFragment implements MusicLibrary.
     private void showShareResult(String error, String where) {
         if (error == null) {
             BulletinFactory.of(this).createSimpleBulletin(R.raw.contact_check, LocaleController.formatString(R.string.MusicTabSharedTo, where)).show();
-        } else if (error.startsWith("PARTLY:")) {
-            BulletinFactory.of(this).createSimpleBulletin(R.raw.info, MusicCloud.describeError(error)).show();
         } else {
-            BulletinFactory.of(this).createSimpleBulletin(R.raw.error, MusicCloud.describeError(error)).show();
+            BulletinFactory.of(this).createSimpleBulletin(R.raw.error, MusicCloud.describeError(error), MESSAGE_LINES).show();
         }
     }
 
@@ -918,12 +993,9 @@ public class MusicPlaylistActivity extends BaseFragment implements MusicLibrary.
             setSharing(true);
             cloud.share(playlist, error -> {
                 setSharing(false);
-                if (error != null && !error.startsWith("PARTLY:")) {
-                    showShareResult(error, null);
-                    return;
-                }
                 if (error != null) {
                     showShareResult(error, null);
+                    return;
                 }
                 openMemberPicker();
             });
@@ -1055,9 +1127,13 @@ public class MusicPlaylistActivity extends BaseFragment implements MusicLibrary.
             return;
         }
         final ItemOptions options = ItemOptions.makeOptions(this, anchor);
+        if (playlist.isShared() && !item.isPosted() && item.refused) {
+            options.add(R.drawable.msg_retry, getString(R.string.MusicTabPostAgain), () -> cloud.postAgain(playlist));
+        }
         options.add(R.drawable.msg_add, getString(R.string.MusicTabAddToPlaylist), () -> MusicNewPlaylist.pickPlaylist(this, Collections.singletonList(track)));
-        final long showDialogId = playlist.isShared() ? -playlist.chatId : track.dialogId;
-        final int showMessageId = playlist.isShared() ? item.messageId : track.messageId;
+        final boolean inGroup = playlist.isShared() && item.isPosted();
+        final long showDialogId = inGroup ? -playlist.chatId : track.dialogId;
+        final int showMessageId = inGroup ? item.messageId : track.messageId;
         if (showDialogId != 0 && showMessageId != 0 && !track.isFromPhone()) {
             options.add(R.drawable.msg_message, getString(R.string.MusicTabShowInChat), () -> {
                 final Bundle args = new Bundle();
@@ -1072,8 +1148,13 @@ public class MusicPlaylistActivity extends BaseFragment implements MusicLibrary.
         }
         if (cloud.canRemove(playlist, item)) {
             options.add(R.drawable.msg_delete, getString(R.string.MusicTabRemoveFromPlaylist), true, () -> {
+                final boolean posted = playlist.isShared() && item.isPosted();
                 final MusicLibrary.Item removed = library.removeFromPlaylist(playlist, item.id);
-                if (playlist.isShared()) {
+                if (playlist.isShared() && !posted) {
+                    // Not in the group: it stops being posted now, and undo posts it again.
+                    cloud.removeSong(playlist, item);
+                }
+                if (posted) {
                     // Gone at once here; deleted from the group for everyone unless undone.
                     BulletinFactory.of(this).createUndoBulletin(LocaleController.formatString(R.string.MusicTabRemovedFrom, track.title),
                         () -> library.restoreItem(playlist, removed), () -> cloud.removeSong(playlist, removed)).show();
@@ -1130,10 +1211,14 @@ public class MusicPlaylistActivity extends BaseFragment implements MusicLibrary.
                 return;
             }
             final boolean shared = playlist.isShared();
-            final long by = shared && !library.isMe(item.addedBy) ? item.addedBy : 0;
+            final boolean waits = shared && !item.isPosted();
+            final long by = shared && !waits && !library.isMe(item.addedBy) ? item.addedBy : 0;
+            final CharSequence line = !waits ? MusicFormat.artistAddedBy(track, item.addedBy, shared)
+                : getString(item.refused ? R.string.MusicTabNotPosted : R.string.MusicTabPosting);
             // No dividers: rows sit on the sheet like tiles, and the playing one gets a rounded tint.
-            cell.set(track, library.getMessageObject(track), MusicFormat.artistAddedBy(track, item.addedBy, shared), by, false);
-            cell.setCurrent(isActive() && track == player.currentTrack(), player.isPlaying());
+            cell.set(track, library.getMessageObject(track), line, by, false);
+            cell.setWaiting(waits);
+            cell.setCurrent(item == currentItem(), player.isPlaying());
             cell.setHighlighted(library.recentlyAdded.contains(item.id));
             cell.menuButton.setOnClickListener(v -> showItemOptions(v, item));
             // Reordering without dragging, for TalkBack and switch access.
@@ -1228,15 +1313,35 @@ public class MusicPlaylistActivity extends BaseFragment implements MusicLibrary.
 
     // ------------------------------------------------------------------ the stage
 
-    /** The player: cover, members, song, seek bar and controls, over a glow taken from the cover. */
+    /**
+     * The player. The song's cover is the picture behind everything, members float on its open part, and the song's
+     * name, the seek bar and the controls stand on the dark below it, within the thumb's reach.
+     */
     private class StageView extends FrameLayout {
+        /** What gives way first, second and third when a window is too low for everything. */
+        private static final int FULL = 0;
+        private static final int NO_PILLS = 1;
+        private static final int NO_SEEK = 2;
+        private static final int NO_TITLE = 3;
+
+        /** Heights in dp. Buttons are at least 48 dp to touch, also where they look smaller. */
+        private static final int PILLS = 48;
+        private static final int INFO = 52;
+        private static final int SEEK = 40;
+        private static final int CONTROLS = 62;
+
+        /** The colour of listening together: rings, the lit button and the line about who listens. */
+        private static final int LIVE = 0xFF7BE495;
+
+        final MusicStageArt art;
         final MusicBubblesView bubbles;
         private final HorizontalScrollView pillsScroll;
         private final LinearLayout pills;
         private final TextView addMemberPill;
         private final TextView groupPill;
         private final TextView modePill;
-        private final BackupImageView cover;
+        /** Closer together, see {@link #fitPills}. */
+        private boolean pillsTight;
         private final FrameLayout infoLayout;
         private final TextView songTitle;
         private final TextView songSubtitle;
@@ -1246,6 +1351,7 @@ public class MusicPlaylistActivity extends BaseFragment implements MusicLibrary.
         private final TextView timeLeft;
         private final TextView timeRight;
         private final LinearLayout controls;
+        private final ArrayList<View> skipButtons = new ArrayList<>();
         private final PlayPauseDrawable playDrawable;
         private final FrameLayout playButton;
         private final LinearLayout idleLayout;
@@ -1253,26 +1359,27 @@ public class MusicPlaylistActivity extends BaseFragment implements MusicLibrary.
         private final TextView idlePrimary;
         private final TextView idleSecondary;
 
-        private final Paint basePaint = new Paint();
-        private final Paint glowPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-        private final Paint scrimPaint = new Paint();
-        private MusicArt.Palette palette;
-        private MusicArt.Palette paletteFrom;
-        private MusicArt.Palette paletteTo;
-        private float paletteT = 1f;
-        private ValueAnimator paletteAnimator;
-        private String paletteKey;
-        private final RectF coverRect = new RectF();
-        private final long start = System.currentTimeMillis();
         private boolean active;
         private boolean draggingSeek;
-        private MusicLibrary.Track shownTrack;
-        /** The cover art last shown: it can arrive after the song, read from the file in the background. */
-        private android.graphics.Bitmap shownArt;
+        private boolean held;
+        /** The tracklist is beside the stage, not under it. */
+        private boolean side;
+        private int level = FULL;
+        private int modeShown;
 
         StageView(Context context) {
             super(context);
-            setWillNotDraw(false);
+
+            art = new MusicStageArt(context, currentAccount);
+            art.setOnArtworkFound(() -> {
+                if (adapter != null) {
+                    adapter.notifyDataSetChanged();
+                }
+            });
+            addView(art, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.MATCH_PARENT));
+
+            bubbles = new MusicBubblesView(context);
+            addView(bubbles, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.MATCH_PARENT));
 
             addView(actionBar, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, Gravity.TOP));
 
@@ -1285,34 +1392,28 @@ public class MusicPlaylistActivity extends BaseFragment implements MusicLibrary.
             addMemberPill.setOnClickListener(v -> addMembers());
             groupPill = pill(context, getString(R.string.MusicTabGroupChat), R.drawable.msg_groups);
             groupPill.setOnClickListener(v -> openGroupChat());
-            modePill = pill(context, getString(R.string.MusicTabTogether), 0);
+            modePill = pill(context, getString(R.string.MusicTabTogether), R.drawable.msg_voice_headphones);
             modePill.setOnClickListener(v -> toggleMode());
-            pills.addView(addMemberPill, LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, 34, 0, 0, 8, 0));
-            pills.addView(groupPill, LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, 34, 0, 0, 8, 0));
-            pills.addView(modePill, LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, 34));
+            pills.addView(addMemberPill, LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, PILLS, 0, 0, 8, 0));
+            pills.addView(groupPill, LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, PILLS, 0, 0, 8, 0));
+            pills.addView(modePill, LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, PILLS));
             addView(pillsScroll);
-
-            cover = new BackupImageView(context);
-            cover.setRoundRadius(dp(22));
-            addView(cover);
-
-            bubbles = new MusicBubblesView(context);
-            addView(bubbles, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.MATCH_PARENT));
 
             infoLayout = new FrameLayout(context);
             songTitle = new TextView(context);
-            songTitle.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 20);
+            songTitle.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 24);
             songTitle.setTypeface(AndroidUtilities.bold());
             songTitle.setTextColor(0xFFFFFFFF);
             songTitle.setSingleLine(true);
             songTitle.setEllipsize(TextUtils.TruncateAt.END);
-            infoLayout.addView(songTitle, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, Gravity.TOP | Gravity.LEFT, 0, 0, 52, 0));
+            songTitle.setIncludeFontPadding(false);
+            infoLayout.addView(songTitle, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, Gravity.TOP | Gravity.LEFT, 0, 0, 56, 0));
             songSubtitle = new TextView(context);
-            songSubtitle.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 14);
-            songSubtitle.setTextColor(0xB3FFFFFF);
+            songSubtitle.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 15);
+            songSubtitle.setTextColor(0xCCFFFFFF);
             songSubtitle.setSingleLine(true);
             songSubtitle.setEllipsize(TextUtils.TruncateAt.END);
-            infoLayout.addView(songSubtitle, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, Gravity.TOP | Gravity.LEFT, 0, 28, 52, 0));
+            infoLayout.addView(songSubtitle, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, Gravity.TOP | Gravity.LEFT, 0, 31, 56, 0));
             reactButton = new ImageView(context);
             reactButton.setScaleType(ImageView.ScaleType.CENTER);
             reactButton.setImageResource(R.drawable.input_smile);
@@ -1320,19 +1421,24 @@ public class MusicPlaylistActivity extends BaseFragment implements MusicLibrary.
             reactButton.setBackground(Theme.createSelectorDrawable(0x33FFFFFF, Theme.RIPPLE_MASK_CIRCLE_20DP));
             reactButton.setContentDescription(getString(R.string.MusicTabReact));
             reactButton.setOnClickListener(v -> showReactions(v));
-            infoLayout.addView(reactButton, LayoutHelper.createFrame(44, 44, Gravity.CENTER_VERTICAL | Gravity.RIGHT));
+            infoLayout.addView(reactButton, LayoutHelper.createFrame(48, 48, Gravity.CENTER_VERTICAL | Gravity.RIGHT));
             addView(infoLayout);
 
-            seekRow = new FrameLayout(context);
+            seekRow = new FrameLayout(context) {
+                @Override
+                public boolean onInterceptTouchEvent(MotionEvent event) {
+                    return held || super.onInterceptTouchEvent(event);
+                }
+            };
             timeLeft = timeText(context);
             timeRight = timeText(context);
             seekRow.addView(timeLeft, LayoutHelper.createFrame(48, LayoutHelper.MATCH_PARENT, Gravity.LEFT | Gravity.CENTER_VERTICAL));
             seekRow.addView(timeRight, LayoutHelper.createFrame(48, LayoutHelper.MATCH_PARENT, Gravity.RIGHT | Gravity.CENTER_VERTICAL));
             timeRight.setGravity(Gravity.RIGHT | Gravity.CENTER_VERTICAL);
-            seekBar = new SeekBarView(context, resourceProvider);
+            // It reads its track's colour from the theme each time it draws; on the stage that is white glass.
+            seekBar = new SeekBarView(context, key -> key == Theme.key_player_progress ? 0xFFFFFFFF
+                : key == Theme.key_player_progressBackground || key == Theme.key_player_progressCachedBackground ? 0x4DFFFFFF : getThemedColor(key));
             seekBar.setLineWidth(4);
-            seekBar.setInnerColor(0x4DFFFFFF);
-            seekBar.setOuterColor(0xFFFFFFFF);
             seekBar.setReportChanges(true);
             seekBar.setDelegate(new SeekBarView.SeekBarViewDelegate() {
                 @Override
@@ -1340,7 +1446,7 @@ public class MusicPlaylistActivity extends BaseFragment implements MusicLibrary.
                     if (stop) {
                         player.seekTo(progress);
                     }
-                    timeLeft.setText(MusicFormat.time(progress * player.duration()));
+                    setTime(timeLeft, MusicFormat.time(progress * player.duration()));
                 }
 
                 @Override
@@ -1353,30 +1459,30 @@ public class MusicPlaylistActivity extends BaseFragment implements MusicLibrary.
                     return LocaleController.formatString(R.string.AccDescrPlayerDuration, MusicFormat.time(player.position()), MusicFormat.time(player.duration()));
                 }
             });
-            seekRow.addView(seekBar, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, 36, Gravity.CENTER_VERTICAL, 44, 0, 44, 0));
+            seekRow.addView(seekBar, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, SEEK, Gravity.CENTER_VERTICAL, 44, 0, 44, 0));
             addView(seekRow);
 
             controls = new LinearLayout(context);
             controls.setOrientation(LinearLayout.HORIZONTAL);
             controls.setGravity(Gravity.CENTER);
             // Even columns; the play button is a circle in the middle one, not a pill stretched to fill it.
-            controls.addView(control(context, new MusicIcons.SeekDrawable(false, dp(28)), R.string.MusicTabSeekBack, v -> player.seekBy(-10)), LayoutHelper.createLinear(0, 48, 1f, Gravity.CENTER));
-            controls.addView(control(context, new MusicIcons.SkipDrawable(false, dp(26)), R.string.MusicTabPrevious, v -> player.previous()), LayoutHelper.createLinear(0, 48, 1f, Gravity.CENTER));
+            addSkipButton(control(context, new MusicIcons.SeekDrawable(false, dp(28)), R.string.MusicTabSeekBack, v -> player.seekBy(-10)));
+            addSkipButton(control(context, new MusicIcons.SkipDrawable(false, dp(26)), R.string.MusicTabPrevious, v -> player.previous()));
             playButton = new FrameLayout(context);
-            playButton.setBackground(Theme.createSimpleSelectorCircleDrawable(dp(58), 0xFFFFFFFF, 0xFFDDDDDD));
+            playButton.setBackground(Theme.createSimpleSelectorCircleDrawable(dp(CONTROLS), 0xFFFFFFFF, 0xFFDDDDDD));
             final ImageView playIcon = new ImageView(context);
             playIcon.setScaleType(ImageView.ScaleType.CENTER);
-            playDrawable = new PlayPauseDrawable(28);
+            playDrawable = new PlayPauseDrawable(30);
             playDrawable.setParent(playIcon);
             playIcon.setImageDrawable(playDrawable);
             playIcon.setColorFilter(0xFF111111);
             playButton.addView(playIcon, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.MATCH_PARENT));
             playButton.setOnClickListener(v -> player.togglePlayPause());
             final FrameLayout playCell = new FrameLayout(context);
-            playCell.addView(playButton, LayoutHelper.createFrame(58, 58, Gravity.CENTER));
-            controls.addView(playCell, LayoutHelper.createLinear(0, 58, 1.2f, Gravity.CENTER));
-            controls.addView(control(context, new MusicIcons.SkipDrawable(true, dp(26)), R.string.MusicTabNext, v -> player.next()), LayoutHelper.createLinear(0, 48, 1f, Gravity.CENTER));
-            controls.addView(control(context, new MusicIcons.SeekDrawable(true, dp(28)), R.string.MusicTabSeekForward, v -> player.seekBy(10)), LayoutHelper.createLinear(0, 48, 1f, Gravity.CENTER));
+            playCell.addView(playButton, LayoutHelper.createFrame(CONTROLS, CONTROLS, Gravity.CENTER));
+            controls.addView(playCell, LayoutHelper.createLinear(0, CONTROLS, 1.2f, Gravity.CENTER));
+            addSkipButton(control(context, new MusicIcons.SkipDrawable(true, dp(26)), R.string.MusicTabNext, v -> player.next()));
+            addSkipButton(control(context, new MusicIcons.SeekDrawable(true, dp(28)), R.string.MusicTabSeekForward, v -> player.seekBy(10)));
             addView(controls);
 
             idleLayout = new LinearLayout(context);
@@ -1384,19 +1490,23 @@ public class MusicPlaylistActivity extends BaseFragment implements MusicLibrary.
             idleLayout.setGravity(Gravity.CENTER_HORIZONTAL);
             idleText = new TextView(context);
             idleText.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 15);
-            idleText.setTextColor(0xE6FFFFFF);
             idleText.setGravity(Gravity.CENTER);
             idleText.setSingleLine(true);
             idleText.setEllipsize(TextUtils.TruncateAt.END);
-            idleLayout.addView(idleText, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 20, 0, 20, 12));
+            idleLayout.addView(idleText, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 20, 0, 20, 14));
             final LinearLayout idleButtons = new LinearLayout(context);
             idleButtons.setOrientation(LinearLayout.HORIZONTAL);
             idlePrimary = bigButton(context, true);
             idleSecondary = bigButton(context, false);
-            idleButtons.addView(idlePrimary, LayoutHelper.createLinear(0, 46, 1f, 0, 0, 6, 0));
-            idleButtons.addView(idleSecondary, LayoutHelper.createLinear(0, 46, 1f, 6, 0, 0, 0));
-            idleLayout.addView(idleButtons, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, 46, 18, 0, 18, 0));
+            idleButtons.addView(idlePrimary, LayoutHelper.createLinear(0, 48, 1f, 0, 0, 6, 0));
+            idleButtons.addView(idleSecondary, LayoutHelper.createLinear(0, 48, 1f, 6, 0, 0, 0));
+            idleLayout.addView(idleButtons, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, 48, 18, 0, 18, 0));
             addView(idleLayout);
+        }
+
+        private void addSkipButton(View button) {
+            skipButtons.add(button);
+            controls.addView(button, LayoutHelper.createLinear(0, 48, 1f, Gravity.CENTER));
         }
 
         private TextView pill(Context context, CharSequence text, int icon) {
@@ -1406,23 +1516,66 @@ public class MusicPlaylistActivity extends BaseFragment implements MusicLibrary.
             view.setTypeface(AndroidUtilities.bold());
             view.setTextColor(0xFFFFFFFF);
             view.setGravity(Gravity.CENTER_VERTICAL);
-            view.setPadding(dp(icon != 0 ? 10 : 14), 0, dp(14), 0);
+            view.setPadding(dp(11), 0, dp(14), 0);
             view.setSingleLine(true);
-            if (icon != 0) {
-                final android.graphics.drawable.Drawable d = context.getResources().getDrawable(icon).mutate();
-                d.setColorFilter(new android.graphics.PorterDuffColorFilter(0xFFFFFFFF, android.graphics.PorterDuff.Mode.SRC_IN));
-                d.setBounds(0, 0, dp(18), dp(18));
-                view.setCompoundDrawables(d, null, null, null);
-                view.setCompoundDrawablePadding(dp(6));
-            }
-            view.setBackground(Theme.createSimpleSelectorRoundRectDrawable(dp(17), 0x2EFFFFFF, 0x4DFFFFFF));
+            final android.graphics.drawable.Drawable d = context.getResources().getDrawable(icon).mutate();
+            d.setColorFilter(new android.graphics.PorterDuffColorFilter(0xFFFFFFFF, android.graphics.PorterDuff.Mode.SRC_IN));
+            d.setBounds(0, 0, dp(18), dp(18));
+            view.setCompoundDrawables(d, null, null, null);
+            view.setCompoundDrawablePadding(dp(6));
+            setPillColor(view, 0x66000000);
             return view;
+        }
+
+        /** Dark glass with a light rim: it reads on a bright cover and on a black one. The touch area is taller. */
+        private void setPillColor(TextView pill, int color) {
+            final android.graphics.drawable.GradientDrawable fill = new android.graphics.drawable.GradientDrawable();
+            fill.setCornerRadius(dp(17));
+            fill.setColor(color);
+            fill.setStroke(Math.max(1, dp(0.66f)), 0x38FFFFFF);
+            final android.graphics.drawable.GradientDrawable mask = new android.graphics.drawable.GradientDrawable();
+            mask.setCornerRadius(dp(17));
+            mask.setColor(0xFFFFFFFF);
+            pill.setBackground(new android.graphics.drawable.InsetDrawable(
+                new android.graphics.drawable.RippleDrawable(android.content.res.ColorStateList.valueOf(0x40FFFFFF), fill, mask), 0, dp(7), 0, dp(7)));
+            // A new background resets it.
+            pill.setPadding(dp(pillsTight ? 9 : 11), 0, dp(pillsTight ? 10 : 14), 0);
+        }
+
+        /**
+         * On a narrow phone the pills are a little smaller and closer together when they would not fit otherwise: the last
+         * one says whether the music is shared, and must not be cut off.
+         */
+        private void fitPills(int width) {
+            float texts = 0;
+            int count = 0;
+            for (int i = 0; i < pills.getChildCount(); i++) {
+                final TextView pill = (TextView) pills.getChildAt(i);
+                if (pill.getVisibility() == VISIBLE) {
+                    count++;
+                    texts += pill.getPaint().measureText(pill.getText().toString()) * dp(14) / pill.getTextSize();
+                }
+            }
+            final boolean tight = texts + count * dp(11 + 18 + 6 + 14) + Math.max(0, count - 1) * dp(8) + dp(14 + 14) > width;
+            if (pillsTight == tight) {
+                return;
+            }
+            pillsTight = tight;
+            pills.setPadding(dp(tight ? 10 : 14), 0, dp(tight ? 10 : 14), 0);
+            for (int i = 0; i < pills.getChildCount(); i++) {
+                final TextView pill = (TextView) pills.getChildAt(i);
+                pill.setTextSize(TypedValue.COMPLEX_UNIT_DIP, tight ? 13 : 14);
+                pill.setPadding(dp(tight ? 9 : 11), 0, dp(tight ? 10 : 14), 0);
+                pill.setCompoundDrawablePadding(dp(tight ? 4 : 6));
+                ((LinearLayout.LayoutParams) pill.getLayoutParams()).rightMargin = i == pills.getChildCount() - 1 ? 0 : dp(tight ? 6 : 8);
+            }
+            pills.requestLayout();
         }
 
         private TextView timeText(Context context) {
             final TextView view = new TextView(context);
             view.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12);
-            view.setTextColor(0xB3FFFFFF);
+            view.setTextColor(0xCCFFFFFF);
             view.setGravity(Gravity.LEFT | Gravity.CENTER_VERTICAL);
             view.setFontFeatureSettings("tnum");
             view.setText("0:00");
@@ -1445,9 +1598,17 @@ public class MusicPlaylistActivity extends BaseFragment implements MusicLibrary.
             view.setTypeface(AndroidUtilities.bold());
             view.setGravity(Gravity.CENTER);
             view.setSingleLine(true);
+            view.setEllipsize(TextUtils.TruncateAt.END);
+            view.setPadding(dp(10), 0, dp(10), 0);
             view.setTextColor(filled ? 0xFF111111 : 0xFFFFFFFF);
-            view.setBackground(Theme.createSimpleSelectorRoundRectDrawable(dp(23), filled ? 0xFFFFFFFF : 0x33FFFFFF, filled ? 0xFFDDDDDD : 0x55FFFFFF));
+            view.setBackground(Theme.createSimpleSelectorRoundRectDrawable(dp(24), filled ? 0xFFFFFFFF : 0x33FFFFFF, filled ? 0xFFDDDDDD : 0x55FFFFFF));
             return view;
+        }
+
+        private CharSequence withHeadphones(CharSequence text) {
+            final android.text.SpannableStringBuilder sb = new android.text.SpannableStringBuilder("h  ");
+            sb.setSpan(new org.telegram.ui.Components.ColoredImageSpan(R.drawable.msg_voice_headphones), 0, 1, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            return sb.append(text);
         }
 
         private void showReactions(View anchor) {
@@ -1458,6 +1619,8 @@ public class MusicPlaylistActivity extends BaseFragment implements MusicLibrary.
             for (String emoji : MusicCloud.SONG_REACTIONS) {
                 final TextView view = new TextView(anchor.getContext());
                 view.setText(emoji);
+                // The default colour is partly see-through, and emoji would be too.
+                view.setTextColor(getThemedColor(Theme.key_actionBarDefaultSubmenuItem));
                 view.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 26);
                 view.setGravity(Gravity.CENTER);
                 view.setBackground(Theme.createSelectorDrawable(getThemedColor(Theme.key_listSelector), Theme.RIPPLE_MASK_CIRCLE_20DP));
@@ -1484,78 +1647,122 @@ public class MusicPlaylistActivity extends BaseFragment implements MusicLibrary.
             AndroidUtilities.runOnUIThread(() -> bubbles.flyIn(userId, x, y), 30);
         }
 
-        @Override
-        protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
-            final int w = MeasureSpec.getSize(widthMeasureSpec);
-            final int h = MeasureSpec.getSize(heightMeasureSpec);
-            final int exactW = MeasureSpec.makeMeasureSpec(w, MeasureSpec.EXACTLY);
-            actionBar.measure(exactW, MeasureSpec.makeMeasureSpec(h, MeasureSpec.AT_MOST));
-            pillsScroll.measure(MeasureSpec.makeMeasureSpec(w, MeasureSpec.EXACTLY), MeasureSpec.makeMeasureSpec(dp(34), MeasureSpec.EXACTLY));
-            infoLayout.measure(MeasureSpec.makeMeasureSpec(w - dp(40), MeasureSpec.EXACTLY), MeasureSpec.makeMeasureSpec(dp(48), MeasureSpec.EXACTLY));
-            seekRow.measure(MeasureSpec.makeMeasureSpec(w - dp(28), MeasureSpec.EXACTLY), MeasureSpec.makeMeasureSpec(dp(36), MeasureSpec.EXACTLY));
-            controls.measure(MeasureSpec.makeMeasureSpec(w - dp(24), MeasureSpec.EXACTLY), MeasureSpec.makeMeasureSpec(dp(60), MeasureSpec.EXACTLY));
-            idleLayout.measure(exactW, MeasureSpec.makeMeasureSpec(h, MeasureSpec.AT_MOST));
-            bubbles.measure(exactW, MeasureSpec.makeMeasureSpec(h, MeasureSpec.EXACTLY));
-            final int coverSize = computeCover(w, h);
-            cover.measure(MeasureSpec.makeMeasureSpec(coverSize, MeasureSpec.EXACTLY), MeasureSpec.makeMeasureSpec(coverSize, MeasureSpec.EXACTLY));
-            setMeasuredDimension(w, h);
+        // -------------------------------------------------------------- places
+
+        /** Chooses what a window this size has room for. {@code most} is the height the stage may take. */
+        void fit(boolean side, int width, int most) {
+            this.side = side;
+            actionBar.measure(MeasureSpec.makeMeasureSpec(width, MeasureSpec.EXACTLY), MeasureSpec.makeMeasureSpec(most, MeasureSpec.AT_MOST));
+            level = FULL;
+            while (level < NO_TITLE && minHeight() > most) {
+                level++;
+            }
+            applyVisibility();
         }
 
-        private int bottomLimit(int h) {
-            return h - dp(22) - dp(12);
+        /** The least height the stage needs for what it shows. */
+        int minHeight() {
+            int height = actionBar.getMeasuredHeight() + dp(CONTROLS + 6) + bottomSpace();
+            if (level < NO_TITLE) {
+                height += dp(INFO + 6);
+            }
+            if (level < NO_SEEK) {
+                height += dp(SEEK + 2);
+            }
+            if (level < NO_PILLS) {
+                height += dp(PILLS - 2);
+            }
+            return height;
         }
 
-        private int contentTop() {
-            return actionBar.getMeasuredHeight() + dp(4) + dp(34) + dp(12);
+        /** Under the controls: the tracklist's rounded edge lies over the stage, or the system's bar does. */
+        private int bottomSpace() {
+            return side ? bottomInset + dp(10) : dp(22 + 10);
+        }
+
+        /** Where the stage's own column ends when the tracklist is beside it. */
+        int columnEnd(int width) {
+            final int room = width - leftInset - rightInset;
+            return leftInset + Math.max(dp(300), Math.min(dp(440), Math.round(room * 0.46f)));
+        }
+
+        private int pillsTop() {
+            return actionBar.getMeasuredHeight() - dp(2);
         }
 
         /** Where the risen tracklist stops: just under the pills, so the header and pills stay in reach. */
         int raisedPanelTop() {
-            return actionBar.getMeasuredHeight() + dp(4) + dp(34) + dp(10);
+            return level < NO_PILLS ? pillsTop() + dp(PILLS + 2) : actionBar.getMeasuredHeight() + dp(2);
         }
 
-        private int lowerTop(int h) {
-            if (active) {
-                return bottomLimit(h) - dp(60) - dp(36) - dp(48) - dp(14);
-            }
-            return bottomLimit(h) - idleLayout.getMeasuredHeight() - dp(6);
+        private void applyVisibility() {
+            pillsScroll.setVisibility(level < NO_PILLS ? VISIBLE : GONE);
+            infoLayout.setVisibility(active && level < NO_TITLE ? VISIBLE : GONE);
+            seekRow.setVisibility(active && level < NO_SEEK ? VISIBLE : GONE);
+            controls.setVisibility(active ? VISIBLE : GONE);
+            idleLayout.setVisibility(active ? GONE : VISIBLE);
         }
 
-        private int computeCover(int w, int h) {
-            final int available = lowerTop(h) - contentTop();
-            return Math.max(dp(64), Math.min(Math.min(available, dp(224)), w - dp(176)));
+        private void measure(View view, int width, int height) {
+            view.measure(MeasureSpec.makeMeasureSpec(width, MeasureSpec.EXACTLY), MeasureSpec.makeMeasureSpec(height, MeasureSpec.EXACTLY));
+        }
+
+        @Override
+        protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
+            final int w = MeasureSpec.getSize(widthMeasureSpec);
+            final int h = MeasureSpec.getSize(heightMeasureSpec);
+            final int column = (side ? columnEnd(w) : w - rightInset) - leftInset;
+            measure(art, w, h);
+            measure(bubbles, w, h);
+            actionBar.measure(MeasureSpec.makeMeasureSpec(column, MeasureSpec.EXACTLY), MeasureSpec.makeMeasureSpec(h, MeasureSpec.AT_MOST));
+            fitPills(column);
+            measure(pillsScroll, column, dp(PILLS));
+            measure(infoLayout, column - dp(40), dp(INFO));
+            measure(seekRow, column - dp(28), dp(SEEK));
+            // On a wide window the buttons stay together.
+            measure(controls, Math.min(column - dp(24), dp(420)), dp(CONTROLS));
+            idleLayout.measure(MeasureSpec.makeMeasureSpec(Math.min(column, dp(460)), MeasureSpec.EXACTLY), MeasureSpec.makeMeasureSpec(h, MeasureSpec.AT_MOST));
+            setMeasuredDimension(w, h);
+        }
+
+        private void place(View view, int left, int top) {
+            view.layout(left, top, left + view.getMeasuredWidth(), top + view.getMeasuredHeight());
         }
 
         @Override
         protected void onLayout(boolean changed, int l, int t, int r, int b) {
             final int w = r - l;
             final int h = b - t;
-            actionBar.layout(0, 0, w, actionBar.getMeasuredHeight());
-            final int pillsTop = actionBar.getMeasuredHeight() + dp(4);
-            pillsScroll.layout(0, pillsTop, w, pillsTop + pillsScroll.getMeasuredHeight());
-            bubbles.layout(0, 0, w, h);
+            final int left = leftInset;
+            final int right = side ? columnEnd(w) : w - rightInset;
+            place(art, 0, 0);
+            place(bubbles, 0, 0);
+            place(actionBar, left, 0);
+            place(pillsScroll, left, pillsTop());
 
-            final int bottom = bottomLimit(h);
-            final int controlsTop = bottom - dp(60);
-            controls.layout(dp(12), controlsTop, dp(12) + controls.getMeasuredWidth(), bottom);
-            final int seekTop = controlsTop - dp(36) - dp(4);
-            seekRow.layout(dp(14), seekTop, dp(14) + seekRow.getMeasuredWidth(), seekTop + dp(36));
-            final int infoTop = seekTop - dp(48) - dp(10);
-            infoLayout.layout(dp(20), infoTop, dp(20) + infoLayout.getMeasuredWidth(), infoTop + dp(48));
+            final int bottom = h - bottomSpace();
+            final int controlsTop = bottom - dp(CONTROLS);
+            place(controls, (left + right - controls.getMeasuredWidth()) / 2, controlsTop);
+            final int seekTop = controlsTop - dp(SEEK + 2);
+            place(seekRow, left + dp(14), seekTop);
+            final int infoTop = (level < NO_SEEK ? seekTop : controlsTop) - dp(INFO + 6);
+            place(infoLayout, left + dp(20), infoTop);
             final int idleTop = bottom - idleLayout.getMeasuredHeight();
-            idleLayout.layout(0, idleTop, w, bottom);
+            place(idleLayout, (left + right - idleLayout.getMeasuredWidth()) / 2, idleTop);
 
-            final int areaTop = contentTop();
-            final int areaBottom = lowerTop(h);
-            final int size = cover.getMeasuredWidth();
-            final int coverLeft = (w - size) / 2;
-            final int coverTop = areaTop + Math.max(0, (areaBottom - areaTop - size) / 2);
-            cover.layout(coverLeft, coverTop, coverLeft + size, coverTop + size);
-            coverRect.set(coverLeft, coverTop, coverLeft + size, coverTop + size);
-            bubbles.setCoverRect(coverRect);
-            // Members float between the pills and the song (or the ways to start), beside the cover.
-            bubbles.setLaneBounds(pillsTop + dp(34) + dp(8), (active ? infoTop : idleTop) - dp(4));
+            // The open part of the cover: under the buttons and above the words.
+            final int header = actionBar.getMeasuredHeight();
+            final int openTop = level < NO_PILLS ? pillsTop() + dp(PILLS) : header;
+            final int textTop = !active ? idleTop : level < NO_TITLE ? infoTop : controlsTop;
+            final int idleEnd = idleText.getVisibility() == VISIBLE ? idleTop + idleText.getMeasuredHeight() : idleTop;
+            final int textEnd = !active ? idleEnd : level < NO_TITLE ? infoTop + dp(INFO) : controlsTop;
+            art.setPlaces(side ? right : w, header, openTop, textTop, textEnd, side);
+            // Members float at its sides, so the middle of the cover stays free.
+            final float inset = Math.max(dp(40), (right - left) * 0.14f);
+            bubbles.setLanes(left + inset, right - inset, openTop + dp(2), textTop - dp(10));
         }
+
+        // -------------------------------------------------------------- content
 
         void update(boolean animated) {
             if (playlist == null) {
@@ -1564,10 +1771,7 @@ public class MusicPlaylistActivity extends BaseFragment implements MusicLibrary.
             final boolean wasActive = active;
             active = isActive();
             final MusicLibrary.Track track = active ? player.currentTrack() : null;
-            infoLayout.setVisibility(active ? VISIBLE : GONE);
-            seekRow.setVisibility(active ? VISIBLE : GONE);
-            controls.setVisibility(active ? VISIBLE : GONE);
-            idleLayout.setVisibility(active ? GONE : VISIBLE);
+            applyVisibility();
 
             // pills
             final boolean shared = playlist.isShared();
@@ -1577,8 +1781,14 @@ public class MusicPlaylistActivity extends BaseFragment implements MusicLibrary.
             addMemberPill.setAlpha(sharing ? 0.5f : 1f);
             modePill.setVisibility(shared ? VISIBLE : GONE);
             final boolean together = player.isTogether(playlist);
-            modePill.setText(together ? "● " + getString(R.string.MusicTabTogether) : getString(R.string.MusicTabOnMyOwn));
-            modePill.setContentDescription(getString(together ? R.string.MusicTabModeTogetherDescription : R.string.MusicTabModeSoloDescription));
+            final int mode = together ? R.string.MusicTabTogether : pendingJoin ? R.string.MusicTabJoining : R.string.MusicTabOnMyOwn;
+            if (modeShown != mode) {
+                modeShown = mode;
+                // Lit in the colour of the rings while on: whether the music is shared shows at a glance.
+                setPillColor(modePill, together ? 0xF21E7A3A : 0x66000000);
+                modePill.setText(getString(mode));
+                modePill.setContentDescription(getString(together ? R.string.MusicTabModeTogetherDescription : R.string.MusicTabModeSoloDescription));
+            }
 
             // members
             // Listeners first, so the people in the session are the ones shown when the group is big.
@@ -1595,37 +1805,18 @@ public class MusicPlaylistActivity extends BaseFragment implements MusicLibrary.
 
             // song or ways to start
             if (active && track != null) {
-                final MessageObject current = library.getMessageObject(track);
-                final android.graphics.Bitmap currentArt = current == null ? null : current.audioCover;
-                if (shownTrack != track || shownArt != currentArt) {
-                    shownTrack = track;
-                    shownArt = currentArt;
-                    songTitle.setText(track.title);
-                    final MusicLibrary.Item item = player.currentItem(playlist);
-                    songSubtitle.setText(MusicFormat.artistAddedBy(track, item == null ? 0 : item.addedBy, shared));
-                    final MessageObject messageObject = library.getMessageObject(track);
-                    MusicArt.setTrackCover(cover, track, messageObject, 224, 22);
-                    final android.graphics.Bitmap art = messageObject == null ? null : messageObject.audioCover;
-                    if (art != null) {
-                        // The stage takes its colours from the cover art.
-                        final MusicLibrary.Track forTrack = track;
-                        androidx.palette.graphics.Palette.from(art).maximumColorCount(16).generate(p -> {
-                            if (p == null || shownTrack != forTrack) {
-                                return;
-                            }
-                            final int c1 = p.getVibrantColor(p.getDominantColor(0xFF7048C8));
-                            final int c2 = p.getDarkVibrantColor(p.getMutedColor(c1));
-                            final float[] h1 = new float[3];
-                            final float[] h2 = new float[3];
-                            androidx.core.graphics.ColorUtils.colorToHSL(c1, h1);
-                            androidx.core.graphics.ColorUtils.colorToHSL(c2, h2);
-                            setPalette("a" + forTrack.key, (int) h1[0], (int) h2[0], true);
-                        });
-                    } else {
-                        final int[] hues = MusicArt.huesFor(track);
-                        setPalette("t" + track.key, hues[0], hues[1], animated);
-                    }
+                art.showSong(track, library.getMessageObject(track));
+                held = player.isHeld(playlist);
+                setTextIfChanged(songTitle, TextUtils.isEmpty(track.title) ? getString(R.string.AudioUnknownTitle) : track.title);
+                final MusicLibrary.Item item = player.currentItem(playlist);
+                // A call paused this phone only: say so, and leave play as the one way on, back to the others.
+                setTextIfChanged(songSubtitle, held ? getString(R.string.MusicTabHeldLine) : MusicFormat.artistAddedBy(track, item == null ? 0 : item.addedBy, shared));
+                songSubtitle.setTextColor(held ? 0xFFFFD27A : 0xCCFFFFFF);
+                for (View button : skipButtons) {
+                    button.setEnabled(!held);
+                    button.setAlpha(held ? 0.35f : 1f);
                 }
+                seekRow.setAlpha(held ? 0.35f : 1f);
                 playDrawable.setPause(player.isPlaying(), animated && wasActive);
                 if (miniPlayDrawable != null) {
                     miniPlayDrawable.setPause(player.isPlaying(), animated && wasActive);
@@ -1634,49 +1825,54 @@ public class MusicPlaylistActivity extends BaseFragment implements MusicLibrary.
                 playButton.setContentDescription(getString(player.isPlaying() ? R.string.AccActionPause : R.string.AccActionPlay));
                 updateProgress();
             } else {
-                shownTrack = null;
-                shownArt = null;
-                cover.setImageDrawable(MusicArt.playlistCover(playlist, dp(22)));
-                setPalette("p" + playlist.id + playlist.hue1, playlist.hue1, playlist.hue2, animated);
-                final boolean empty = playlist.items.isEmpty();
-                if (empty) {
-                    idleText.setText(getString(R.string.MusicTabEmptyPlaylist));
-                    idlePrimary.setText(getString(R.string.MusicTabAddSongs));
-                    idlePrimary.setOnClickListener(v -> MusicAddSheet.show(MusicPlaylistActivity.this, playlist));
-                    idleSecondary.setVisibility(GONE);
-                } else if (shared && !live.isEmpty()) {
-                    idleText.setText(MusicFormat.listening(new ArrayList<>(live)));
-                    idlePrimary.setText(getString(R.string.MusicTabListenTogether));
-                    idlePrimary.setOnClickListener(v -> join());
-                    idleSecondary.setVisibility(VISIBLE);
-                    idleSecondary.setText(getString(R.string.MusicTabPlayOnMyOwn));
-                    idleSecondary.setOnClickListener(v -> playOnMyOwn());
-                } else if (shared) {
-                    // Nobody is listening yet: starting a session is the point of a shared playlist.
-                    idleText.setText(LocaleController.formatPluralString("MusicTabSongsCount", playlist.items.size()));
-                    idlePrimary.setText(getString(R.string.MusicTabListenTogether));
-                    idlePrimary.setOnClickListener(v -> join());
-                    idleSecondary.setVisibility(VISIBLE);
-                    idleSecondary.setText(getString(R.string.MusicTabPlayOnMyOwn));
-                    idleSecondary.setOnClickListener(v -> playOnMyOwn());
-                } else {
-                    idleText.setText(LocaleController.formatPluralString("MusicTabSongsCount", playlist.items.size()));
-                    idlePrimary.setText(getString(R.string.MusicTabPlay));
-                    idlePrimary.setOnClickListener(v -> player.playPlaylist(playlist, null, 0));
-                    idleSecondary.setVisibility(VISIBLE);
-                    idleSecondary.setText(getString(R.string.MusicTabShuffle));
-                    idleSecondary.setOnClickListener(v -> {
-                        final List<MusicLibrary.Track> tracks = library.playlistTracks(playlist);
-                        if (!tracks.isEmpty()) {
-                            player.playPlaylist(playlist, tracks.get(org.telegram.messenger.Utilities.fastRandom.nextInt(tracks.size())), 0);
-                        }
-                    });
-                }
+                held = false;
+                art.showPlaylist(playlist.hue1, playlist.hue2, playlist.emoji);
+                updateWaysToStart(shared, live);
             }
             if (wasActive != active) {
                 requestLayout();
             }
-            invalidate();
+        }
+
+        private void updateWaysToStart(boolean shared, HashSet<Long> live) {
+            final boolean someoneListens = shared && !live.isEmpty();
+            idleText.setTextColor(someoneListens ? LIVE : 0xE6FFFFFF);
+            // How many songs there are says the tracklist below.
+            idleText.setVisibility(someoneListens || playlist.items.isEmpty() ? VISIBLE : GONE);
+            if (playlist.items.isEmpty()) {
+                idleText.setText(getString(R.string.MusicTabEmptyPlaylist));
+                idlePrimary.setText(getString(R.string.MusicTabAddSongs));
+                idlePrimary.setOnClickListener(v -> MusicAddSheet.show(MusicPlaylistActivity.this, playlist));
+                idleSecondary.setVisibility(GONE);
+                return;
+            }
+            if (someoneListens) {
+                idleText.setText("● " + MusicFormat.listening(new ArrayList<>(live)));
+            }
+            idleSecondary.setVisibility(VISIBLE);
+            if (shared) {
+                // Starting a session is the point of a shared playlist, also while nobody is listening yet.
+                idlePrimary.setText(withHeadphones(getString(pendingJoin ? R.string.MusicTabJoining : R.string.MusicTabListenTogether)));
+                idlePrimary.setOnClickListener(v -> join());
+                idleSecondary.setText(getString(R.string.MusicTabPlayOnMyOwn));
+                idleSecondary.setOnClickListener(v -> playOnMyOwn());
+            } else {
+                idlePrimary.setText(getString(R.string.MusicTabPlay));
+                idlePrimary.setOnClickListener(v -> player.playPlaylist(playlist, null, 0));
+                idleSecondary.setText(getString(R.string.MusicTabShuffle));
+                idleSecondary.setOnClickListener(v -> {
+                    final List<MusicLibrary.Track> tracks = library.playlistTracks(playlist);
+                    if (!tracks.isEmpty()) {
+                        player.playPlaylist(playlist, tracks.get(org.telegram.messenger.Utilities.fastRandom.nextInt(tracks.size())), 0);
+                    }
+                });
+            }
+        }
+
+        private void setTextIfChanged(TextView view, CharSequence text) {
+            if (!TextUtils.equals(view.getText(), text)) {
+                view.setText(text);
+            }
         }
 
         void updateProgress() {
@@ -1686,67 +1882,15 @@ public class MusicPlaylistActivity extends BaseFragment implements MusicLibrary.
             final double duration = player.duration();
             final double position = player.position();
             seekBar.setProgress(duration > 0 ? (float) (position / duration) : 0);
-            timeLeft.setText(MusicFormat.time(position));
-            timeRight.setText("-" + MusicFormat.time(Math.max(0, duration - position)));
+            setTime(timeLeft, MusicFormat.time(position));
+            setTime(timeRight, "-" + MusicFormat.time(Math.max(0, duration - position)));
         }
 
-        private void setPalette(String key, int hue1, int hue2, boolean animated) {
-            if (key.equals(paletteKey)) {
-                return;
+        /** Progress comes several times a second: only a new text is worth a new picture. */
+        private void setTime(TextView view, String time) {
+            if (!time.contentEquals(view.getText())) {
+                view.setText(time);
             }
-            paletteKey = key;
-            final MusicArt.Palette next = MusicArt.palette(hue1, hue2);
-            if (palette == null || !animated) {
-                palette = paletteFrom = paletteTo = next;
-                paletteT = 1f;
-                invalidate();
-                return;
-            }
-            paletteFrom = palette;
-            paletteTo = next;
-            if (paletteAnimator != null) {
-                paletteAnimator.cancel();
-            }
-            paletteAnimator = ValueAnimator.ofFloat(0f, 1f);
-            paletteAnimator.setDuration(700);
-            paletteAnimator.addUpdateListener(a -> {
-                paletteT = (float) a.getAnimatedValue();
-                palette = MusicArt.Palette.mix(paletteFrom, paletteTo, paletteT);
-                invalidate();
-            });
-            paletteAnimator.start();
-        }
-
-        @Override
-        protected void onDraw(Canvas canvas) {
-            final int w = getWidth();
-            final int h = getHeight();
-            if (palette == null) {
-                palette = MusicArt.palette(playlist.hue1, playlist.hue2);
-            }
-            basePaint.setColor(palette.base);
-            canvas.drawRect(0, 0, w, h, basePaint);
-
-            final boolean animate = LiteMode.isEnabled(LiteMode.FLAG_CALLS_ANIMATIONS);
-            final float t = (System.currentTimeMillis() - start) / 1000f;
-            final float breath = active && player.isPlaying() && animate ? (float) (0.5 + 0.5 * Math.sin(t * 1.6)) : 0.3f;
-            final float cx = coverRect.isEmpty() ? w / 2f : coverRect.centerX();
-            final float cy = coverRect.isEmpty() ? h / 2f : coverRect.centerY();
-            final float s = coverRect.isEmpty() ? dp(200) : coverRect.width();
-            drawGlow(canvas, cx - s * 0.45f, cy - s * 0.25f, s * (0.95f + 0.12f * breath), palette.glow1);
-            drawGlow(canvas, cx + s * 0.5f, cy + s * 0.1f, s * (0.9f + 0.1f * (1 - breath)), palette.glow2);
-            drawGlow(canvas, cx, cy + s * 0.55f, s * (0.8f + 0.15f * breath), palette.glow3);
-
-            scrimPaint.setShader(new LinearGradient(0, 0, 0, h, 0x57000000, 0x9E000000, Shader.TileMode.CLAMP));
-            canvas.drawRect(0, 0, w, h, scrimPaint);
-            if (active && player.isPlaying() && animate) {
-                invalidate();
-            }
-        }
-
-        private void drawGlow(Canvas canvas, float x, float y, float radius, int color) {
-            glowPaint.setShader(new RadialGradient(x, y, Math.max(1, radius), (color & 0x00FFFFFF) | 0xB3000000, color & 0x00FFFFFF, Shader.TileMode.CLAMP));
-            canvas.drawCircle(x, y, radius, glowPaint);
         }
     }
 

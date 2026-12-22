@@ -17,6 +17,7 @@ import android.graphics.Rect;
 import android.graphics.RectF;
 import android.graphics.Shader;
 import android.graphics.drawable.Drawable;
+import android.os.SystemClock;
 import android.text.TextPaint;
 import android.text.TextUtils;
 import android.view.View;
@@ -25,8 +26,6 @@ import androidx.annotation.NonNull;
 import androidx.core.graphics.ColorUtils;
 
 import org.telegram.messenger.AndroidUtilities;
-import org.telegram.messenger.FileLoader;
-import org.telegram.messenger.ImageLocation;
 import org.telegram.messenger.ImageReceiver;
 import org.telegram.messenger.MessagesController;
 import org.telegram.messenger.MessageObject;
@@ -36,8 +35,8 @@ import org.telegram.ui.Components.AvatarDrawable;
 import org.telegram.ui.Components.BackupImageView;
 
 /**
- * Generated covers for songs without artwork, playlists and artists, and the stage palette taken from a cover's hues.
- * Telegram's own artwork is used whenever a song carries it.
+ * Covers for songs, playlists and artists. A song's own artwork is used whenever it has one; see {@link MusicCovers} for
+ * where that is found and {@link MusicCoverPainter} for the pictures drawn for the rest.
  */
 public final class MusicArt {
 
@@ -59,20 +58,9 @@ public final class MusicArt {
         return ColorUtils.HSLToColor(new float[]{((h % 360) + 360) % 360, s, l});
     }
 
-    public static int hsla(float h, float s, float l, float a) {
-        return ColorUtils.setAlphaComponent(hsl(h, s, l), (int) (255 * a));
-    }
-
-    /** Two hues that stay the same for a song, from its title and artist. */
+    /** Two hues that go together and stay the same for a name. */
     public static int[] huesFor(String seed) {
-        final int hash = seed == null ? 0 : seed.hashCode();
-        final int h1 = Math.abs(hash % 360);
-        final int h2 = (h1 + 40 + Math.abs((hash >> 9) % 60)) % 360;
-        return new int[]{h1, h2};
-    }
-
-    public static int[] huesFor(MusicLibrary.Track track) {
-        return huesFor(track == null ? "" : (track.title + "\u0000" + track.performer));
+        return MusicCoverPainter.hues(seed);
     }
 
     /** The first letters of up to two words. */
@@ -88,6 +76,24 @@ public final class MusicArt {
             }
         }
         return sb.length() == 0 ? "?" : sb.toString().toUpperCase();
+    }
+
+    /** Whether an emoji is the plain note every playlist starts with: see {@link MusicCoverPainter#drawNote}. */
+    static boolean isNote(String emoji) {
+        return MusicLibrary.PLAYLIST_EMOJI[0].equals(emoji);
+    }
+
+    /** A playlist's name with its emoji in front, when somebody picked one for it. */
+    static String titleOf(MusicLibrary.Playlist playlist) {
+        return TextUtils.isEmpty(playlist.emoji) || isNote(playlist.emoji) ? playlist.title : playlist.emoji + " " + playlist.title;
+    }
+
+    /**
+     * Draws a small endless animation on, 30 times a second: it goes on for as long as a song plays, and more would only
+     * cost battery. All of them get their turn in the same frame.
+     */
+    static void drawOn(View view) {
+        view.postInvalidateDelayed(33 - SystemClock.uptimeMillis() % 33);
     }
 
     /** A gradient cover with soft light and an emoji or initials. */
@@ -144,7 +150,9 @@ public final class MusicArt {
             final float r = round ? Math.min(w, h) / 2f : radius;
             canvas.drawRoundRect(rect, r, r, paint);
             canvas.drawRoundRect(rect, r, r, glow);
-            if (!TextUtils.isEmpty(label)) {
+            if (isNote(label)) {
+                MusicCoverPainter.drawNote(canvas, rect.centerX(), rect.centerY(), Math.min(w, h) * 0.52f, textPaint);
+            } else if (!TextUtils.isEmpty(label)) {
                 textPaint.setTextSize(Math.min(w, h) * (label.length() <= 2 && Character.isLetter(label.codePointAt(0)) ? 0.38f : 0.46f));
                 final Paint.FontMetrics fm = textPaint.getFontMetrics();
                 canvas.drawText(label, rect.centerX(), rect.centerY() - (fm.ascent + fm.descent) / 2f, textPaint);
@@ -167,11 +175,6 @@ public final class MusicArt {
         }
     }
 
-    public static CoverDrawable trackCover(MusicLibrary.Track track, float radius) {
-        final int[] hues = huesFor(track);
-        return new CoverDrawable(hues[0], hues[1], "♪", radius);
-    }
-
     public static CoverDrawable playlistCover(MusicLibrary.Playlist playlist, float radius) {
         return new CoverDrawable(playlist.hue1, playlist.hue2, playlist.emoji, radius);
     }
@@ -181,23 +184,10 @@ public final class MusicArt {
         return new CoverDrawable(hues[0], hues[1], initials(name), 0, true);
     }
 
-    /** Shows a song's artwork when it has one, otherwise a generated cover. */
+    /** Shows a song's artwork when it has one, otherwise a drawn cover of its own. */
     public static void setTrackCover(BackupImageView view, MusicLibrary.Track track, MessageObject messageObject, int sizeDp, int radiusDp) {
         view.setRoundRadius(dp(radiusDp));
-        final CoverDrawable fallback = trackCover(track, dp(radiusDp));
-        if (messageObject != null && messageObject.audioCover != null) {
-            view.setImageBitmap(messageObject.audioCover);
-            return;
-        }
-        final TLRPC.Document document = messageObject == null ? null : messageObject.getDocument();
-        if (document != null && document.thumbs != null && !document.thumbs.isEmpty()) {
-            final TLRPC.PhotoSize thumb = FileLoader.getClosestPhotoSizeWithSize(document.thumbs, dp(sizeDp));
-            if (thumb != null && !(thumb instanceof TLRPC.TL_photoStrippedSize) && !(thumb instanceof TLRPC.TL_photoPathSize)) {
-                view.setImage(ImageLocation.getForDocument(thumb, document), sizeDp + "_" + sizeDp, fallback, messageObject);
-                return;
-            }
-        }
-        view.setImageDrawable(fallback);
+        MusicCovers.show(view, track, messageObject, sizeDp);
     }
 
     /**
@@ -208,16 +198,29 @@ public final class MusicArt {
         public final long userId;
         private final ImageReceiver image;
         private final AvatarDrawable placeholder = new AvatarDrawable();
+        private final int account;
         private final int intrinsic;
         private boolean attached;
+        private boolean known;
 
         public UserAvatar(View parent, int account, long userId, int sizeDp) {
             this.userId = userId;
+            this.account = account;
             intrinsic = dp(sizeDp);
             image = new ImageReceiver(parent);
-            final TLRPC.User user = MessagesController.getInstance(account).getUser(userId);
-            placeholder.setInfo(account, user);
-            image.setForUserOrChat(user, placeholder);
+            // Their colour, until Telegram says who they are.
+            placeholder.setInfo(userId);
+            image.setImageBitmap(placeholder);
+            findUser();
+        }
+
+        private void findUser() {
+            final TLRPC.User user = known ? null : MessagesController.getInstance(account).getUser(userId);
+            if (user != null) {
+                known = true;
+                placeholder.setInfo(account, user);
+                image.setForUserOrChat(user, placeholder);
+            }
         }
 
         public void setTextSize(int size) {
@@ -240,6 +243,7 @@ public final class MusicArt {
 
         @Override
         public void draw(@NonNull Canvas canvas) {
+            findUser();
             final Rect b = getBounds();
             image.setRoundRadius(b.width() / 2);
             image.setImageCoords(b.left, b.top, b.width(), b.height());
@@ -271,46 +275,4 @@ public final class MusicArt {
         }
     }
 
-    /** Stage colours from a cover's hues: a dark base, three glows and a light accent. */
-    public static final class Palette {
-        public final int base;
-        public final int glow1;
-        public final int glow2;
-        public final int glow3;
-        public final int highlight;
-
-        Palette(int base, int glow1, int glow2, int glow3, int highlight) {
-            this.base = base;
-            this.glow1 = glow1;
-            this.glow2 = glow2;
-            this.glow3 = glow3;
-            this.highlight = highlight;
-        }
-
-        public static Palette mix(Palette a, Palette b, float t) {
-            if (a == null || t >= 1) {
-                return b;
-            }
-            if (b == null || t <= 0) {
-                return a;
-            }
-            return new Palette(
-                ColorUtils.blendARGB(a.base, b.base, t),
-                ColorUtils.blendARGB(a.glow1, b.glow1, t),
-                ColorUtils.blendARGB(a.glow2, b.glow2, t),
-                ColorUtils.blendARGB(a.glow3, b.glow3, t),
-                ColorUtils.blendARGB(a.highlight, b.highlight, t)
-            );
-        }
-    }
-
-    public static Palette palette(int hue1, int hue2) {
-        return new Palette(
-            hsl(hue1, 0.46f, 0.14f),
-            hsl(hue1, 0.70f, 0.46f),
-            hsl(hue2, 0.72f, 0.52f),
-            hsl((hue1 + hue2) / 2f + 30, 0.60f, 0.40f),
-            hsl(hue2, 0.90f, 0.66f)
-        );
-    }
 }

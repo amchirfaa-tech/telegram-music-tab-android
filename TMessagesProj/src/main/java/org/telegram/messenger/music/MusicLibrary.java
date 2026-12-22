@@ -18,6 +18,7 @@ import org.telegram.messenger.ApplicationLoader;
 import org.telegram.messenger.FileLoader;
 import org.telegram.messenger.FileLog;
 import org.telegram.messenger.MessageObject;
+import org.telegram.messenger.MessagesController;
 import org.telegram.messenger.UserConfig;
 import org.telegram.messenger.Utilities;
 import org.telegram.tgnet.SerializedData;
@@ -73,6 +74,10 @@ public class MusicLibrary {
         public boolean inLibrary;
         byte[] message;
         MessageObject messageObject;
+        /** Marks the picture that came with the song: equal for equal pictures, 0 for none. See {@link #hasStamp}. */
+        long picture;
+        /** Its file's name and size, once somebody asked. See {@link #fileOf}. */
+        String file;
 
         public boolean isFromPhone() {
             return path != null;
@@ -143,8 +148,19 @@ public class MusicLibrary {
         public String rank;
         public long addedBy;
         public long addedAt;
-        /** In a shared playlist, the song's message in the group. */
+        /** In a shared playlist, the song's message in the group; 0 while the group does not have the song. */
         public int messageId;
+        /** The group's unsent message for a song on its way there from the phone (a negative id), or 0. */
+        int sendingId;
+        /** How often this song from the phone was handed over for sending and nothing came of it yet. */
+        int tries;
+        /** The group did not take the song: it stays in the list on this phone only. */
+        public boolean refused;
+
+        /** In the group, so every member has it. A session plays only these. */
+        public boolean isPosted() {
+            return messageId > 0;
+        }
 
         @Override
         public String getRank() {
@@ -179,9 +195,33 @@ public class MusicLibrary {
         /** This user's own control messages in the group, edited in place. */
         public int myOrderMsgId;
         public int myLiveMsgId;
+        /**
+         * While this phone posts the playlist's songs to its group, the songs keep the places they have here; when all
+         * are in, the others get this order if they would show another one.
+         */
+        boolean keepOrder;
+        /** The group has no card yet: sharing was cut short. */
+        boolean cardPending;
 
         public boolean isShared() {
             return chatId != 0;
+        }
+
+        /** Whether this phone still has songs to post to the playlist's group. */
+        public boolean isPosting() {
+            if (isShared()) {
+                for (Item item : items) {
+                    if (!item.isPosted() && !item.refused) {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+
+        /** Whether something is left to do in the group: songs or a card to post, or this user's session to close. */
+        boolean isUnfinished() {
+            return isShared() && (cardPending || myLiveMsgId != 0 || isPosting());
         }
 
         public List<Item> sortedItems() {
@@ -510,9 +550,11 @@ public class MusicLibrary {
                 track.dialogId = messageObject.getDialogId();
                 track.messageId = messageObject.getId();
                 track.message = serialize(messageObject.messageOwner);
+                track.picture = pictureOf(messageObject.messageOwner);
             }
             track.messageObject = messageObject;
             tracks.put(key, track);
+            stamps = null;
         } else {
             if (track.messageObject == null) {
                 track.messageObject = messageObject;
@@ -610,9 +652,7 @@ public class MusicLibrary {
                 track.messageObject = localMessage(track.path, track.title, track.performer, (long) track.duration);
                 applyCover(track);
             } else if (track.message != null) {
-                final SerializedData data = new SerializedData(track.message);
-                final TLRPC.Message message = TLRPC.Message.TLdeserialize(data, data.readInt32(false), false);
-                data.cleanup();
+                final TLRPC.Message message = deserialize(track.message);
                 if (message != null) {
                     track.messageObject = new MessageObject(currentAccount, message, false, true);
                 }
@@ -621,6 +661,102 @@ public class MusicLibrary {
             FileLog.e(e);
         }
         return track.messageObject;
+    }
+
+    private TLRPC.Message deserialize(byte[] bytes) {
+        try {
+            final SerializedData data = new SerializedData(bytes);
+            final TLRPC.Message message = TLRPC.Message.TLdeserialize(data, data.readInt32(false), false);
+            if (message != null) {
+                // Where the file is on this phone, for songs uploaded from it.
+                message.readAttachPath(data, me());
+            }
+            data.cleanup();
+            return message;
+        } catch (Exception e) {
+            FileLog.e(e);
+            return null;
+        }
+    }
+
+    // ------------------------------------------------------------------ channels' stamps
+
+    /** A picture that songs by this many artists have is not their cover. */
+    private static final int STAMP_ARTISTS = 3;
+    /** Where the guests start in "A feat. B", "A & C" or "A (remix)". */
+    private static final java.util.regex.Pattern GUESTS = java.util.regex.Pattern.compile("(?i)\\s*(?:[,;&/+(\\[]|\\b(?:feat|ft|featuring|with|and|x|vs)\\b).*");
+
+    /** The pictures that are stamps; null when songs came in since they were looked for. */
+    private HashSet<Long> stamps;
+
+    /**
+     * Whether the picture that came with a song is its channel's stamp. Music channels often put their logo on every
+     * song they post, as they put ads in the artist's place: it says nothing about the song and makes all look alike.
+     */
+    public boolean hasStamp(MessageObject messageObject) {
+        final long picture = messageObject == null ? 0 : pictureOf(messageObject.messageOwner);
+        if (picture == 0) {
+            return false;
+        }
+        if (stamps == null) {
+            stamps = findStamps(tracks.values());
+        }
+        return stamps.contains(picture);
+    }
+
+    /** The pictures on songs by several artists, except where the songs are one album, such as a film's music. */
+    static HashSet<Long> findStamps(Collection<Track> tracks) {
+        final HashMap<Long, HashSet<String>> artists = new HashMap<>();
+        final HashMap<Long, HashSet<String>> albums = new HashMap<>();
+        for (Track track : tracks) {
+            if (track.picture == 0) {
+                continue;
+            }
+            HashSet<String> by = artists.get(track.picture);
+            HashSet<String> on = albums.get(track.picture);
+            if (by == null) {
+                artists.put(track.picture, by = new HashSet<>());
+                albums.put(track.picture, on = new HashSet<>());
+            }
+            by.add(mainArtist(track));
+            final String album = cleanArtist(track.album);
+            on.add(album == null ? "" : MusicSearch.normalize(album));
+        }
+        final HashSet<Long> out = new HashSet<>();
+        for (java.util.Map.Entry<Long, HashSet<String>> entry : artists.entrySet()) {
+            final HashSet<String> on = albums.get(entry.getKey());
+            if (entry.getValue().size() >= STAMP_ARTISTS && (on.size() > 1 || on.contains(""))) {
+                out.add(entry.getKey());
+            }
+        }
+        return out;
+    }
+
+    /** Whose song it is, without guests. Songs with an ad in the artist's place count as someone's each. */
+    private static String mainArtist(Track track) {
+        final String artist = track.artistName();
+        if (artist == null) {
+            return track.performer != null && track.performer.indexOf('@') >= 0 ? "@" + track.title : "";
+        }
+        final String main = MusicSearch.normalize(GUESTS.matcher(artist).replaceFirst(""));
+        return main.isEmpty() ? MusicSearch.normalize(artist) : main;
+    }
+
+    /** A mark of the picture that came with a song, from the tiny preview Telegram makes of it. */
+    private static long pictureOf(TLRPC.Message message) {
+        final TLRPC.Document document = message == null ? null : MessageObject.getDocument(message);
+        if (document != null && document.thumbs != null) {
+            for (TLRPC.PhotoSize size : document.thumbs) {
+                if (size instanceof TLRPC.TL_photoStrippedSize && size.bytes != null) {
+                    long mark = size.bytes.length;
+                    for (byte b : size.bytes) {
+                        mark = mark * 1000003 + b;
+                    }
+                    return mark;
+                }
+            }
+        }
+        return 0;
     }
 
     private final HashMap<String, Bitmap> covers = new HashMap<>();
@@ -662,6 +798,11 @@ public class MusicLibrary {
 
     /** The picture embedded in an audio file (ID3, MP4, FLAC or Ogg), scaled down to about {@code maxSize}. */
     public static Bitmap readEmbeddedCover(String path, int maxSize) {
+        // Covers are opaque: half the memory of full colour, which matters with a few hundred songs on a phone.
+        return readEmbeddedCover(path, maxSize, Bitmap.Config.RGB_565);
+    }
+
+    public static Bitmap readEmbeddedCover(String path, int maxSize, Bitmap.Config config) {
         final MediaMetadataRetriever retriever = new MediaMetadataRetriever();
         try {
             retriever.setDataSource(path);
@@ -678,8 +819,7 @@ public class MusicLibrary {
             }
             final BitmapFactory.Options options = new BitmapFactory.Options();
             options.inSampleSize = sample;
-            // Covers are opaque: half the memory of full colour, which matters with a few hundred songs on a phone.
-            options.inPreferredConfig = Bitmap.Config.RGB_565;
+            options.inPreferredConfig = config;
             return BitmapFactory.decodeByteArray(art, 0, art.length, options);
         } catch (Throwable e) {
             FileLog.e(e, false);
@@ -804,6 +944,7 @@ public class MusicLibrary {
                     track.albumChecked = true;
                     if (!TextUtils.isEmpty(albums[i])) {
                         track.album = albums[i].trim();
+                        stamps = null;
                         any = true;
                     }
                 }
@@ -893,15 +1034,58 @@ public class MusicLibrary {
             return 0;
         }
         if (p.isShared()) {
-            return MusicCloud.getInstance(currentAccount).addSongs(p, list, null);
+            return MusicCloud.getInstance(currentAccount).addSongs(p, list);
         }
-        final HashSet<String> present = new HashSet<>();
+        return append(p, list, by);
+    }
+
+    /** A song's file by name and size: the same for a file on this phone and its copy in a group. Empty if unknown. */
+    private String fileOf(Track track) {
+        if (track == null) {
+            return "";
+        }
+        if (track.file == null) {
+            if (track.path != null) {
+                final File f = new File(track.path);
+                track.file = f.length() + ":" + FileLoader.fixFileName(f.getName());
+            } else {
+                final MessageObject mo = getMessageObject(track);
+                track.file = fileOf(mo == null ? null : mo.getDocument());
+            }
+        }
+        return track.file;
+    }
+
+    private static String fileOf(TLRPC.Document document) {
+        return document == null ? "" : document.size + ":" + FileLoader.getDocumentFileName(document);
+    }
+
+    /** Whether a playlist has a song. A file on this phone counts as there when the playlist has its copy from a group. */
+    public boolean hasSong(Playlist p, Track track) {
+        return p != null && track != null && hasSong(p, track.key, track.isFromPhone() ? fileOf(track) : null);
+    }
+
+    /** The same for a song that may not be in Music. */
+    public boolean hasSong(Playlist p, MessageObject messageObject) {
+        final String key = keyFor(messageObject);
+        return p != null && key != null && hasSong(p, key, key.startsWith("file:") ? fileOf(messageObject.getDocument()) : null);
+    }
+
+    private boolean hasSong(Playlist p, String key, String file) {
         for (Item item : p.items) {
-            present.add(item.trackKey);
+            if (item.trackKey.equals(key) || file != null && file.equals(fileOf(tracks.get(item.trackKey)))) {
+                return true;
+            }
         }
+        return false;
+    }
+
+    /** Puts songs at the end of a playlist, skipping ones it has. In a shared one they still have to be posted. */
+    int append(Playlist p, List<Track> list, long by) {
+        final HashSet<String> seen = new HashSet<>();
         final ArrayList<Track> fresh = new ArrayList<>();
         for (Track track : list) {
-            if (track != null && present.add(track.key)) {
+            if (track != null && seen.add(track.key) && !hasSong(p, track)) {
                 fresh.add(track);
             }
         }
@@ -916,6 +1100,7 @@ public class MusicLibrary {
             final Track track = fresh.get(i);
             if (!tracks.containsKey(track.key)) {
                 tracks.put(track.key, track);
+                stamps = null;
             }
             final Item item = new Item();
             item.id = newId("it_");
@@ -947,11 +1132,46 @@ public class MusicLibrary {
 
     /** Undo puts the item back in its place: it still has its rank. */
     public void restoreItem(Playlist p, Item item) {
-        if (p == null || item == null || p.findItem(item.id) != null) {
+        if (p == null || item == null) {
             return;
         }
+        boolean rankTaken = false;
+        for (Item other : p.items) {
+            if (other.id.equals(item.id) || other.trackKey.equals(item.trackKey)) {
+                return;
+            }
+            rankTaken |= other.rank.equals(item.rank);
+        }
         p.items.add(item);
+        if (p.isShared()) {
+            rankShared(p);
+        } else if (rankTaken) {
+            // Another song was moved to its place since.
+            renewRanks(p.sortedItems());
+        }
         touch(p);
+        if (p.isPosting()) {
+            MusicCloud.getInstance(currentAccount).postWaiting(p);
+        }
+    }
+
+    /** Ranks a list afresh, in the order it has. */
+    static void renewRanks(List<Item> ordered) {
+        final List<String> ranks = MusicRanks.even(ordered.size());
+        for (int i = 0; i < ordered.size(); i++) {
+            ordered.get(i).rank = ranks.get(i);
+        }
+    }
+
+    /** Moves an item of a sorted list: only its rank changes, or everyone's when its new neighbours leave no room. */
+    static void moveRank(List<Item> sorted, int from, int to) {
+        final String rank = MusicRanks.forMove(sorted, from, to);
+        if (rank != null) {
+            sorted.get(from).rank = rank;
+        } else {
+            sorted.add(to, sorted.remove(from));
+            renewRanks(sorted);
+        }
     }
 
     /** Moves an item: only its rank changes, so concurrent moves by other members cannot conflict. */
@@ -967,26 +1187,35 @@ public class MusicLibrary {
                 break;
             }
         }
-        if (from < 0 || from == toIndex) {
+        final int to = Math.max(0, Math.min(toIndex, sorted.size() - 1));
+        if (from < 0 || from == to) {
             return;
         }
         if (p.isShared()) {
             // The whole order goes to the others; the newest order any member set wins.
-            final Item moved = sorted.remove(from);
-            sorted.add(Math.max(0, Math.min(toIndex, sorted.size())), moved);
-            p.orderIds.clear();
-            for (Item item : sorted) {
-                p.orderIds.add(item.messageId);
+            sorted.add(to, sorted.remove(from));
+            renewRanks(sorted);
+            // Songs still on their way keep the places they have now; the others learn them when all are posted.
+            p.keepOrder = p.isPosting();
+            setOrder(p, postedIds(sorted));
+            if (!p.keepOrder) {
+                rankShared(p);
             }
-            p.orderT = MusicCloud.getInstance(currentAccount).now();
-            p.orderBy = me();
-            rankShared(p);
             touch(p);
-            MusicCloud.getInstance(currentAccount).saveOrderLater(p);
             return;
         }
-        sorted.get(from).rank = MusicRanks.forMove(sorted, from, Math.max(0, Math.min(toIndex, sorted.size() - 1)));
+        moveRank(sorted, from, to);
         touch(p);
+    }
+
+    /** This user's order for everyone. It is newer than the one it replaces even if that came from a clock ahead. */
+    private void setOrder(Playlist p, List<Integer> ids) {
+        final MusicCloud cloud = MusicCloud.getInstance(currentAccount);
+        p.orderIds.clear();
+        p.orderIds.addAll(ids);
+        p.orderT = Math.max(cloud.now(), p.orderT + 1);
+        p.orderBy = me();
+        cloud.saveOrderLater(p);
     }
 
     /** Members other than the user who are listening together now. */
@@ -1043,19 +1272,41 @@ public class MusicLibrary {
         return new String[]{null, t};
     }
 
-    /** Turns a playlist on this phone into a shared one living in a group; its songs come back from the group. */
+    /**
+     * Turns a playlist on this phone into a shared one living in a group. Its songs stay in the list while they are
+     * posted there, and each becomes the group's when the group has it.
+     */
     void makeShared(Playlist p, long chatId) {
         dismissedChats.remove(chatId);
+        setHome(p, chatId);
+        p.keepOrder = true;
+        p.cardPending = true;
+        touch(p);
+    }
+
+    /** Sharing failed before anything reached the group: the playlist is on this phone only again. */
+    void unshare(Playlist p) {
+        setHome(p, 0);
+        touch(p);
+    }
+
+    private void setHome(Playlist p, long chatId) {
         p.chatId = chatId;
-        p.items.clear();
+        p.together = false;
+        p.keepOrder = false;
+        p.cardPending = false;
         p.orderIds.clear();
         p.orderT = 0;
         p.orderBy = 0;
         p.myOrderMsgId = 0;
         p.myLiveMsgId = 0;
         p.memberIds.clear();
-        p.memberIds.add(me());
-        touch(p);
+        p.memberIds.add(chatId == 0 ? ME : me());
+        for (Item item : p.items) {
+            item.sendingId = 0;
+            item.tries = 0;
+            item.refused = false;
+        }
     }
 
     /** A playlist shared with the user, found in one of their groups. */
@@ -1087,9 +1338,19 @@ public class MusicLibrary {
         if (p == null || !playlists.containsKey(p.id)) {
             return;
         }
-        playlists.remove(p.id);
-        playlistOrder.remove(p.id);
         dismissedChats.add(p.chatId);
+        for (int i = p.items.size() - 1; i >= 0; i--) {
+            if (p.items.get(i).isPosted()) {
+                p.items.remove(i);
+            }
+        }
+        if (p.items.isEmpty()) {
+            playlists.remove(p.id);
+            playlistOrder.remove(p.id);
+        } else {
+            // Songs the group never got are the user's own: they stay, in a playlist on this phone.
+            setHome(p, 0);
+        }
         changed();
     }
 
@@ -1134,36 +1395,190 @@ public class MusicLibrary {
         }
         p.orderT = t;
         p.orderBy = by;
+        // A member arranged the songs the group has so far: that goes for this phone too.
+        p.keepOrder = false;
         rankShared(p);
         touch(p);
     }
 
-    /** Ranks a shared playlist's songs: in the order in force, then songs added since, oldest first. */
     private void rankShared(Playlist p) {
-        final HashMap<Integer, Item> byMessage = new HashMap<>();
-        for (Item item : p.items) {
-            byMessage.put(item.messageId, item);
+        renewRanks(p.keepOrder ? keptOrder(p.items) : sharedOrder(p.items, p.orderIds));
+    }
+
+    /**
+     * The order every member's phone shows: the order in force, then the songs added since, oldest first. Songs the
+     * group does not have come last.
+     */
+    static ArrayList<Item> sharedOrder(Collection<Item> items, List<Integer> orderIds) {
+        final HashMap<Integer, Item> posted = new HashMap<>();
+        final ArrayList<Item> own = new ArrayList<>();
+        for (Item item : items) {
+            if (item.isPosted()) {
+                posted.put(item.messageId, item);
+            } else {
+                own.add(item);
+            }
         }
-        final ArrayList<Item> ordered = new ArrayList<>(p.items.size());
-        final HashSet<Integer> placed = new HashSet<>();
-        for (Integer id : p.orderIds) {
-            final Item item = byMessage.get(id);
-            if (item != null && placed.add(id)) {
+        final ArrayList<Item> ordered = new ArrayList<>(items.size());
+        for (Integer id : orderIds) {
+            final Item item = posted.remove(id);
+            if (item != null) {
                 ordered.add(item);
             }
         }
-        final ArrayList<Item> rest = new ArrayList<>();
-        for (Item item : p.items) {
-            if (!placed.contains(item.messageId)) {
-                rest.add(item);
-            }
-        }
+        final ArrayList<Item> rest = new ArrayList<>(posted.values());
         Collections.sort(rest, (a, b) -> Integer.compare(a.messageId, b.messageId));
         ordered.addAll(rest);
-        final List<String> ranks = MusicRanks.after(null, ordered.size());
-        for (int i = 0; i < ordered.size(); i++) {
-            ordered.get(i).rank = ranks.get(i);
+        Collections.sort(own, MusicRanks.COMPARATOR);
+        ordered.addAll(own);
+        return ordered;
+    }
+
+    /**
+     * The order while this phone posts its songs: as they are in the list, after the songs the group had before them and
+     * before those that came in meanwhile. Songs that just arrived from the group have no rank yet.
+     */
+    static ArrayList<Item> keptOrder(Collection<Item> items) {
+        final ArrayList<Item> known = new ArrayList<>();
+        final ArrayList<Item> arrived = new ArrayList<>();
+        int firstPosted = Integer.MAX_VALUE;
+        for (Item item : items) {
+            if (item.rank.isEmpty()) {
+                arrived.add(item);
+                continue;
+            }
+            known.add(item);
+            if (item.isPosted()) {
+                firstPosted = Math.min(firstPosted, item.messageId);
+            }
         }
+        Collections.sort(known, MusicRanks.COMPARATOR);
+        Collections.sort(arrived, (a, b) -> Integer.compare(a.messageId, b.messageId));
+        final ArrayList<Item> ordered = new ArrayList<>(items.size());
+        final ArrayList<Item> later = new ArrayList<>();
+        for (Item item : arrived) {
+            (item.messageId < firstPosted ? ordered : later).add(item);
+        }
+        ordered.addAll(known);
+        ordered.addAll(later);
+        return ordered;
+    }
+
+    private static ArrayList<Integer> postedIds(List<Item> ordered) {
+        final ArrayList<Integer> ids = new ArrayList<>(ordered.size());
+        for (Item item : ordered) {
+            if (item.isPosted()) {
+                ids.add(item.messageId);
+            }
+        }
+        return ids;
+    }
+
+    /** After songs were posted, refused or removed: ranks them, and once none is on its way, settles the order. */
+    void settleShared(Playlist p) {
+        rankShared(p);
+        if (p.keepOrder && !p.isPosting()) {
+            p.keepOrder = false;
+            final ArrayList<Integer> mine = postedIds(p.sortedItems());
+            if (!mine.equals(postedIds(sharedOrder(p.items, p.orderIds)))) {
+                setOrder(p, mine);
+            }
+            rankShared(p);
+        }
+        touch(p);
+    }
+
+    /** The songs this phone still has to post to the playlist's group, in playlist order. */
+    List<Item> waitingItems(Playlist p) {
+        final ArrayList<Item> out = new ArrayList<>();
+        if (p != null && p.isShared()) {
+            for (Item item : p.sortedItems()) {
+                if (!item.isPosted() && !item.refused) {
+                    out.add(item);
+                }
+            }
+        }
+        return out;
+    }
+
+    /** The song waiting to be posted that a group's message holds, if any. */
+    private Item waitingFor(Playlist p, MessageObject messageObject, String key) {
+        for (Item item : p.items) {
+            if (!item.isPosted() && item.trackKey.equals(key)) {
+                return item;
+            }
+        }
+        // An upload that ended while the app was closed: the group's file has its name and size.
+        final TLRPC.Document document = messageObject.getDocument();
+        if (document == null || !isMe(messageObject.getFromChatId())) {
+            return null;
+        }
+        for (Item item : p.items) {
+            final Track track = item.isPosted() || item.sendingId == 0 ? null : tracks.get(item.trackKey);
+            if (track == null || track.path == null) {
+                continue;
+            }
+            if (fileOf(track).equals(fileOf(document))) {
+                return item;
+            }
+        }
+        return null;
+    }
+
+    /** Songs that became the group's copy of themselves, by the key they had before. */
+    private final HashMap<String, String> successors = new HashMap<>();
+
+    /** The song a playlist has in place of one uploaded to its group a moment ago, or the same song. */
+    Track successor(Track track) {
+        final String key = track == null ? null : successors.get(track.key);
+        final Track next = key == null ? null : tracks.get(key);
+        return next == null ? track : next;
+    }
+
+    /** The group has this song now: the waiting one becomes the group's copy, in the same place. */
+    void markPosted(Playlist p, Item item, MessageObject messageObject) {
+        final Track before = tracks.get(item.trackKey);
+        final Track track = trackForMessage(messageObject, messageObject.getFromChatId());
+        if (track == null) {
+            return;
+        }
+        for (Item other : p.items) {
+            if (other != item && (other.messageId == messageObject.getId() || other.trackKey.equals(track.key))) {
+                // The list has the group's copy already.
+                p.items.remove(item);
+                return;
+            }
+        }
+        if (before != null && before != track) {
+            successors.put(before.key, track.key);
+            if (track.messageObject != null && track.messageObject.audioCover == null && before.messageObject != null) {
+                track.messageObject.audioCover = before.messageObject.audioCover;
+            }
+            if (TextUtils.isEmpty(track.album)) {
+                track.album = before.album;
+                track.albumChecked = before.albumChecked;
+            }
+        }
+        item.id = "m" + messageObject.getId();
+        item.messageId = messageObject.getId();
+        item.trackKey = track.key;
+        item.addedBy = messageObject.getFromChatId();
+        item.addedAt = messageObject.messageOwner.date * 1000L;
+        item.sendingId = 0;
+        item.tries = 0;
+        item.refused = false;
+    }
+
+    /** The shared playlist's song that is being uploaded as this unsent message. */
+    Item itemBySendingId(Playlist p, int sendingId) {
+        if (p != null && sendingId < 0) {
+            for (Item item : p.items) {
+                if (item.sendingId == sendingId) {
+                    return item;
+                }
+            }
+        }
+        return null;
     }
 
     private Item sharedItem(Playlist p, MessageObject messageObject) {
@@ -1190,7 +1605,9 @@ public class MusicLibrary {
     void setSharedSongs(Playlist p, List<MessageObject> messages) {
         final HashMap<Integer, Item> existing = new HashMap<>();
         for (Item item : p.items) {
-            existing.put(item.messageId, item);
+            if (item.isPosted()) {
+                existing.put(item.messageId, item);
+            }
         }
         final ArrayList<Item> fresh = new ArrayList<>();
         final HashSet<String> keys = new HashSet<>();
@@ -1202,24 +1619,29 @@ public class MusicLibrary {
             newest = Math.max(newest, mo.getId());
             Item item = existing.get(mo.getId());
             if (item == null) {
-                item = sharedItem(p, mo);
+                item = waitingFor(p, mo, keyFor(mo));
+                if (item != null) {
+                    markPosted(p, item, mo);
+                } else {
+                    item = sharedItem(p, mo);
+                }
             } else {
                 trackForMessage(mo, item.addedBy);
             }
-            if (item != null && keys.add(item.trackKey)) {
+            if (item != null && item.isPosted() && keys.add(item.trackKey)) {
                 fresh.add(item);
             }
         }
-        // Telegram's search can lag a moment behind new messages: songs newer than its results stay.
+        // Telegram's search can lag a moment behind new messages: songs newer than its results stay, and so do those
+        // the group does not have.
         for (Item item : p.items) {
-            if (item.messageId > newest && keys.add(item.trackKey)) {
+            if ((!item.isPosted() || item.messageId > newest) && keys.add(item.trackKey)) {
                 fresh.add(item);
             }
         }
         p.items.clear();
         p.items.addAll(fresh);
-        rankShared(p);
-        touch(p);
+        settleShared(p);
     }
 
     /** One song that arrived in the group. Returns its track, or null if it was there already. */
@@ -1228,6 +1650,12 @@ public class MusicLibrary {
             if (item.messageId == messageObject.getId()) {
                 return null;
             }
+        }
+        final Item waiting = waitingFor(p, messageObject, keyFor(messageObject));
+        if (waiting != null) {
+            markPosted(p, waiting, messageObject);
+            settleShared(p);
+            return null;
         }
         final Item item = sharedItem(p, messageObject);
         if (item == null) {
@@ -1239,14 +1667,13 @@ public class MusicLibrary {
             }
         }
         p.items.add(item);
-        rankShared(p);
+        settleShared(p);
         recentlyAdded.add(item.id);
         final String itemId = item.id;
         AndroidUtilities.runOnUIThread(() -> {
             recentlyAdded.remove(itemId);
             changedSilently();
         }, 2400);
-        touch(p);
         return tracks.get(item.trackKey);
     }
 
@@ -1259,8 +1686,7 @@ public class MusicLibrary {
             }
         }
         if (removed) {
-            rankShared(p);
-            touch(p);
+            settleShared(p);
         }
     }
 
@@ -1305,10 +1731,25 @@ public class MusicLibrary {
         return out;
     }
 
+    /** The songs every member has, in playlist order: a session plays these, so all phones go through the same list. */
+    public List<Track> sessionTracks(Playlist p) {
+        final ArrayList<Track> out = new ArrayList<>();
+        for (Item item : p.sortedItems()) {
+            final Track track = item.isPosted() ? tracks.get(item.trackKey) : null;
+            if (track != null) {
+                out.add(track);
+            }
+        }
+        return out;
+    }
+
     /** Playlist order for the sync math: item ids and song lengths. */
     public List<MusicSync.Entry> syncOrder(Playlist p) {
         final ArrayList<MusicSync.Entry> order = new ArrayList<>();
         for (Item item : p.sortedItems()) {
+            if (!item.isPosted()) {
+                continue;
+            }
             final Track track = tracks.get(item.trackKey);
             order.add(new MusicSync.Entry(item.id, track == null ? 0 : track.duration));
         }
@@ -1322,6 +1763,7 @@ public class MusicLibrary {
         playlists.clear();
         playlistOrder.clear();
         recentlyAdded.clear();
+        stamps = null;
         changed();
     }
 
@@ -1340,35 +1782,63 @@ public class MusicLibrary {
         }
     }
 
-    private final Runnable saveRunnable = this::saveNow;
+    private final Runnable saveRunnable = () -> saveNow(null);
 
     private void save() {
         AndroidUtilities.cancelRunOnUIThread(saveRunnable);
         AndroidUtilities.runOnUIThread(saveRunnable, 300);
     }
 
-    private void saveNow() {
-        final String json;
+    /** Stores the library right away, and then runs {@code after}, also when that failed. */
+    void saveNow(Runnable after) {
+        String made = null;
         try {
-            json = toJson().toString();
+            made = toJson().toString();
+        } catch (Exception e) {
+            FileLog.e(e);
+        }
+        final String json = made;
+        final File target = file();
+        noteUnfinished();
+        Utilities.globalQueue.postRunnable(() -> {
+            if (json != null) {
+                write(target, json);
+            }
+            if (after != null) {
+                AndroidUtilities.runOnUIThread(after);
+            }
+        });
+    }
+
+    /** Set while a shared playlist is unfinished, so that the app can tell without loading the library. */
+    private static final String KEY_UNFINISHED = "music_unfinished";
+
+    static boolean hasUnfinished(int account) {
+        return MessagesController.getMainSettings(account).getBoolean(KEY_UNFINISHED, false);
+    }
+
+    private void noteUnfinished() {
+        boolean unfinished = false;
+        for (Playlist p : playlists.values()) {
+            unfinished |= p.isUnfinished();
+        }
+        if (unfinished != hasUnfinished(currentAccount)) {
+            MessagesController.getMainSettings(currentAccount).edit().putBoolean(KEY_UNFINISHED, unfinished).apply();
+        }
+    }
+
+    private static void write(File target, String json) {
+        final File tmp = new File(target.getPath() + ".tmp");
+        try (FileOutputStream out = new FileOutputStream(tmp)) {
+            out.write(json.getBytes(StandardCharsets.UTF_8));
         } catch (Exception e) {
             FileLog.e(e);
             return;
         }
-        final File target = file();
-        Utilities.globalQueue.postRunnable(() -> {
-            final File tmp = new File(target.getPath() + ".tmp");
-            try (FileOutputStream out = new FileOutputStream(tmp)) {
-                out.write(json.getBytes(StandardCharsets.UTF_8));
-            } catch (Exception e) {
-                FileLog.e(e);
-                return;
-            }
-            if (!tmp.renameTo(target)) {
-                target.delete();
-                tmp.renameTo(target);
-            }
-        });
+        if (!tmp.renameTo(target)) {
+            target.delete();
+            tmp.renameTo(target);
+        }
     }
 
     private JSONObject toJson() throws Exception {
@@ -1400,6 +1870,7 @@ public class MusicLibrary {
             o.put("inLibrary", t.inLibrary);
             if (t.message != null) {
                 o.put("message", Base64.encodeToString(t.message, Base64.NO_WRAP));
+                o.put("picture", t.picture);
             }
             tracksJson.put(o);
         }
@@ -1426,6 +1897,8 @@ public class MusicLibrary {
             o.put("orderBy", p.orderBy);
             o.put("myOrderMsgId", p.myOrderMsgId);
             o.put("myLiveMsgId", p.myLiveMsgId);
+            o.put("keepOrder", p.keepOrder);
+            o.put("cardPending", p.cardPending);
             final JSONArray items = new JSONArray();
             for (Item item : p.items) {
                 final JSONObject io = new JSONObject();
@@ -1435,6 +1908,15 @@ public class MusicLibrary {
                 io.put("addedBy", item.addedBy);
                 io.put("addedAt", item.addedAt);
                 io.put("messageId", item.messageId);
+                if (item.sendingId != 0) {
+                    io.put("sendingId", item.sendingId);
+                }
+                if (item.tries != 0) {
+                    io.put("tries", item.tries);
+                }
+                if (item.refused) {
+                    io.put("refused", true);
+                }
                 items.put(io);
             }
             o.put("items", items);
@@ -1482,6 +1964,8 @@ public class MusicLibrary {
                 final String message = optString(o, "message");
                 if (message != null) {
                     t.message = Base64.decode(message, Base64.NO_WRAP);
+                    // Lists saved by earlier builds do not have the mark yet.
+                    t.picture = o.has("picture") ? o.optLong("picture") : pictureOf(deserialize(t.message));
                 }
                 tracks.put(t.key, t);
             }
@@ -1523,6 +2007,9 @@ public class MusicLibrary {
                 p.orderBy = o.optLong("orderBy");
                 p.myOrderMsgId = o.optInt("myOrderMsgId");
                 p.myLiveMsgId = o.optInt("myLiveMsgId");
+                p.keepOrder = p.chatId != 0 && o.optBoolean("keepOrder");
+                p.cardPending = p.chatId != 0 && o.optBoolean("cardPending");
+                boolean ranksValid = true;
                 final JSONArray items = o.optJSONArray("items");
                 for (int k = 0; items != null && k < items.length(); k++) {
                     final JSONObject io = items.getJSONObject(k);
@@ -1533,13 +2020,21 @@ public class MusicLibrary {
                     item.addedBy = io.optLong("addedBy");
                     item.addedAt = io.optLong("addedAt");
                     item.messageId = io.optInt("messageId");
+                    item.sendingId = io.optInt("sendingId");
+                    item.tries = io.optInt("tries");
+                    item.refused = io.optBoolean("refused");
                     if (p.chatId == 0 && item.addedBy < 0) {
                         // Songs a demo member added in an earlier version: they are the user's now.
                         item.addedBy = ME;
                     }
-                    if (tracks.containsKey(item.trackKey)) {
+                    // A negative message id was a song being uploaded in an earlier version: the group has it by now.
+                    if (tracks.containsKey(item.trackKey) && item.messageId >= 0) {
                         p.items.add(item);
+                        ranksValid &= MusicRanks.isValid(item.rank);
                     }
+                }
+                if (!ranksValid) {
+                    renewRanks(p.sortedItems());
                 }
                 playlists.put(p.id, p);
                 playlistOrder.add(p.id);

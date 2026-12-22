@@ -176,7 +176,7 @@ final class MusicIcons {
             canvas.drawRoundRect(rect, radius, radius, bg);
             final float cx = rect.centerX();
             final float cy = rect.centerY();
-            final float arm = Math.min(rect.width(), rect.height()) * 0.12f;
+            final float arm = Math.max(dp(7), Math.min(rect.width(), rect.height()) * 0.12f);
             canvas.drawLine(cx - arm, cy, cx + arm, cy, plus);
             canvas.drawLine(cx, cy - arm, cx, cy + arm, plus);
         }

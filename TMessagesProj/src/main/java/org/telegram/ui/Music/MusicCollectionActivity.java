@@ -285,13 +285,13 @@ public class MusicCollectionActivity extends BaseFragment implements MusicLibrar
 
             final LinearLayout buttons = new LinearLayout(context);
             buttons.setOrientation(HORIZONTAL);
-            buttons.addView(button(context, getString(R.string.MusicTabPlay), true, v -> player.play(context(), tracks, null, 0)), LayoutHelper.createLinear(0, 44, 1f, 0, 0, 6, 0));
+            buttons.addView(button(context, getString(R.string.MusicTabPlay), true, v -> player.play(context(), tracks, null, 0)), LayoutHelper.createLinear(0, 48, 1f, 0, 0, 6, 0));
             buttons.addView(button(context, getString(R.string.MusicTabShuffle), false, v -> {
                 final ArrayList<MusicLibrary.Track> shuffled = new ArrayList<>(tracks);
                 Collections.shuffle(shuffled);
                 player.play(context(), shuffled, null, 0);
-            }), LayoutHelper.createLinear(0, 44, 1f, 6, 0, 0, 0));
-            addView(buttons, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, 44, 16, 18, 16, 0));
+            }), LayoutHelper.createLinear(0, 48, 1f, 6, 0, 0, 0));
+            addView(buttons, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, 48, 16, 18, 16, 0));
         }
 
         private TextView button(Context context, CharSequence text, boolean filled, OnClickListener click) {
@@ -302,7 +302,7 @@ public class MusicCollectionActivity extends BaseFragment implements MusicLibrar
             view.setGravity(Gravity.CENTER);
             final int accent = getThemedColor(Theme.key_featuredStickers_addButton);
             view.setTextColor(filled ? getThemedColor(Theme.key_featuredStickers_buttonText) : accent);
-            view.setBackground(Theme.createSimpleSelectorRoundRectDrawable(dp(12), filled ? accent : Theme.multAlpha(accent, 0.12f), Theme.multAlpha(filled ? 0xFFFFFFFF : accent, 0.2f)));
+            view.setBackground(Theme.createSimpleSelectorRoundRectDrawable(dp(24), filled ? accent : Theme.multAlpha(accent, 0.12f), Theme.multAlpha(filled ? 0xFFFFFFFF : accent, 0.2f)));
             view.setOnClickListener(click);
             return view;
         }

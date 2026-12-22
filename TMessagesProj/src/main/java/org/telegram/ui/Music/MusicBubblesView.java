@@ -11,7 +11,6 @@ import android.annotation.SuppressLint;
 import android.content.Context;
 import android.graphics.Canvas;
 import android.graphics.Paint;
-import android.graphics.RectF;
 import android.text.TextPaint;
 import android.view.View;
 
@@ -27,8 +26,8 @@ import java.util.List;
 import java.util.Set;
 
 /**
- * Members floating in two lanes beside the cover: they drift slowly, pulse with the music, glow green while they listen,
- * fly in when they join, and send reactions that rise out of their bubble.
+ * Members floating at the two sides of the cover: they drift slowly, pulse with the music, wear a green ring while they
+ * listen, fly in when they join, and send reactions that rise out of their bubble.
  */
 @SuppressLint("ViewConstructor")
 public class MusicBubblesView extends View {
@@ -59,8 +58,8 @@ public class MusicBubblesView extends View {
 
     private final ArrayList<Bubble> bubbles = new ArrayList<>();
     private final ArrayList<Floater> floaters = new ArrayList<>();
-    private final RectF cover = new RectF();
     private final Paint ringPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint edgePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint glowPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint shadowPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final TextPaint emojiPaint = new TextPaint(Paint.ANTI_ALIAS_FLAG);
@@ -74,29 +73,30 @@ public class MusicBubblesView extends View {
         ringPaint.setStyle(Paint.Style.STROKE);
         ringPaint.setStrokeWidth(dp(2.5f));
         ringPaint.setColor(0xFF4BD566);
-        glowPaint.setColor(0x334BD566);
-        shadowPaint.setColor(0x40000000);
+        // A light edge keeps a photo apart from the cover behind it.
+        edgePaint.setStyle(Paint.Style.STROKE);
+        edgePaint.setStrokeWidth(dp(1.5f));
+        edgePaint.setColor(0xB3FFFFFF);
+        glowPaint.setColor(0x4D4BD566);
+        shadowPaint.setColor(0x59000000);
         emojiPaint.setTextAlign(Paint.Align.CENTER);
         emojiPaint.setTextSize(dp(28));
         setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_YES);
     }
 
-    public void setCoverRect(RectF rect) {
-        if (!cover.equals(rect)) {
-            cover.set(rect);
-            invalidate();
-        }
-    }
-
-    private float laneTop = Float.NaN;
-    private float laneBottom = Float.NaN;
+    private float leftLane;
+    private float rightLane;
+    private float laneTop;
+    private float laneBottom;
 
     /**
-     * The vertical room the lanes may use beside the cover: below the pills and above the song title. Bubbles stay
-     * inside it and shrink a little when it is tight, so they never overlap or cover the controls.
+     * The middles of the two lanes, and the height they may use: below the buttons and above the song's name. Bubbles
+     * stay inside it and shrink a little when it is tight, so they never overlap or cover the controls.
      */
-    public void setLaneBounds(float top, float bottom) {
-        if (laneTop != top || laneBottom != bottom) {
+    public void setLanes(float left, float right, float top, float bottom) {
+        if (leftLane != left || rightLane != right || laneTop != top || laneBottom != bottom) {
+            leftLane = left;
+            rightLane = right;
             laneTop = top;
             laneBottom = bottom;
             invalidate();
@@ -129,7 +129,7 @@ public class MusicBubblesView extends View {
             if (bubble == null) {
                 bubble = new Bubble();
                 bubble.userId = id;
-                bubble.avatar = new MusicArt.UserAvatar(this, UserConfig.selectedAccount, id, 46);
+                bubble.avatar = new MusicArt.UserAvatar(this, UserConfig.selectedAccount, id, 48);
                 if (isAttachedToWindow()) {
                     bubble.avatar.attach();
                 }
@@ -139,7 +139,7 @@ public class MusicBubblesView extends View {
             final int index = next.size();
             bubble.lane = index % 2;
             bubble.slot = index / 2;
-            bubble.size = dp(46 - (index % 3) * 6);
+            bubble.size = dp(48 - (index % 3) * 5);
             bubble.avatar.setTextSize((int) (bubble.size * 0.38f));
             next.add(bubble);
         }
@@ -201,8 +201,8 @@ public class MusicBubblesView extends View {
             f.x = ownReactionX;
             f.y = ownReactionY;
         } else {
-            f.x = cover.centerX();
-            f.y = cover.bottom;
+            f.x = (leftLane + rightLane) / 2f;
+            f.y = laneBottom;
         }
         f.start = System.currentTimeMillis();
         floaters.add(f);
@@ -229,36 +229,35 @@ public class MusicBubblesView extends View {
 
     @Override
     protected void onDraw(Canvas canvas) {
-        if (cover.isEmpty()) {
-            return;
-        }
         final long now = System.currentTimeMillis();
         final boolean animate = animationsAllowed();
         final float t = animate ? (now - startTime) / 1000f : 0f;
         final float level = playing && animate ? 0.5f + 0.5f * (float) Math.sin(t * 2.2f) : 0f;
 
-        final float leftLane = cover.left / 2f;
-        final float rightLane = (cover.right + getWidth()) / 2f;
-        final float roomTop = Float.isNaN(laneTop) ? cover.top : laneTop;
-        final float roomBottom = Float.isNaN(laneBottom) ? cover.bottom : laneBottom;
-        final int fullestLane = (bubbles.size() + 1) / 2;
-        // Each lane gets equal slots; bubbles shrink (down to 28 dp) when the room is short.
-        final float slotHeight = fullestLane > 0 ? (roomBottom - roomTop) / fullestLane : 0;
-        final float maxSize = Math.max(dp(28), Math.min(dp(46), slotHeight - dp(8)));
+        // Each lane gets equal slots of at least 42 dp; who does not fit is left out, the ones listening last of all.
+        final float room = laneBottom - laneTop;
+        final int fits = Math.min(MAX_PER_LANE, (int) (room / dp(42)));
+        final int fullestLane = Math.min(fits, (bubbles.size() + 1) / 2);
+        // 13 dp are left between two photos for the rings around them.
+        final float maxSize = fullestLane > 0 ? Math.max(dp(30), Math.min(dp(48), room / fullestLane - dp(13))) : 0;
         boolean needsFrame = false;
 
         for (Bubble b : bubbles) {
+            if (b.slot >= fits) {
+                b.x = b.lane == 0 ? leftLane : rightLane;
+                b.y = laneBottom;
+                continue;
+            }
             final int perLane = (bubbles.size() + (b.lane == 0 ? 1 : 0)) / 2;
-            final int slots = Math.max(1, Math.min(MAX_PER_LANE, perLane));
             final float size = Math.min(b.size, maxSize);
-            final float laneSlot = (roomBottom - roomTop) / slots;
+            final float laneSlot = room / Math.min(fits, perLane);
             float targetX = b.lane == 0 ? leftLane : rightLane;
-            float targetY = roomTop + laneSlot * (b.slot + 0.5f);
+            float targetY = laneTop + laneSlot * (b.slot + 0.5f);
             if (animate) {
                 // Drift less when the slot is tight, so neighbours never touch.
-                final float room = Math.max(0, Math.min(1, (laneSlot - size * 1.16f) / dp(16)));
+                final float free = Math.max(0, Math.min(1, (laneSlot - size * 1.16f) / dp(16)));
                 targetX += (float) (Math.sin(t * 0.7f + b.phase) * dp(6) + Math.sin(t * 0.31f + b.phase * 2) * dp(4));
-                targetY += (float) ((Math.cos(t * 0.53f + b.phase * 1.3f) * dp(5) + Math.sin(t * 0.23f + b.phase) * dp(3)) * room);
+                targetY += (float) ((Math.cos(t * 0.53f + b.phase * 1.3f) * dp(5) + Math.sin(t * 0.23f + b.phase) * dp(3)) * free);
             }
             float scale = 1f + (b.live ? (laneSlot > size * 1.3f ? 0.16f : 0.06f) : 0.04f) * level;
             if (b.appearStart > 0) {
@@ -284,9 +283,7 @@ public class MusicBubblesView extends View {
             }
             b.avatar.setBounds((int) (targetX - r), (int) (targetY - r), (int) (targetX + r), (int) (targetY + r));
             b.avatar.draw(canvas);
-            if (b.live) {
-                canvas.drawCircle(targetX, targetY, r + dp(2.5f), ringPaint);
-            }
+            canvas.drawCircle(targetX, targetY, b.live ? r + dp(2.5f) : r + dp(0.5f), b.live ? ringPaint : edgePaint);
         }
 
         for (int i = floaters.size() - 1; i >= 0; i--) {
@@ -306,8 +303,10 @@ public class MusicBubblesView extends View {
             needsFrame = true;
         }
 
-        if (needsFrame || (animate && (playing || !bubbles.isEmpty()) && isShown())) {
+        if (needsFrame) {
             invalidate();
+        } else if (animate && !bubbles.isEmpty() && isShown()) {
+            MusicArt.drawOn(this);
         }
     }
 }

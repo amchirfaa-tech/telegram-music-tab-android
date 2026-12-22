@@ -236,6 +236,11 @@ public class MusicTrackCell extends FrameLayout {
         return selectable && checkBox.isChecked();
     }
 
+    /** A song that is not in the shared playlist's group (yet): its cover is pale, and the line under its name says why. */
+    public void setWaiting(boolean waiting) {
+        cover.setAlpha(waiting ? 0.45f : 1f);
+    }
+
     /** The song playing now: a soft accent tile behind the row, an accent title and moving bars over the cover. */
     public void setCurrent(boolean current, boolean playing) {
         this.current = current;
@@ -313,7 +318,7 @@ public class MusicTrackCell extends FrameLayout {
         @Override
         protected void onDraw(Canvas canvas) {
             rect.set(0, 0, getWidth(), getHeight());
-            canvas.drawRoundRect(rect, dp(10), dp(10), shade);
+            canvas.drawRoundRect(rect, dp(12), dp(12), shade);
             final float t = (System.currentTimeMillis() - start) / 1000f;
             final float barW = dp(3.5f);
             final float gap = dp(3);
@@ -328,7 +333,7 @@ public class MusicTrackCell extends FrameLayout {
                 x += barW + gap;
             }
             if (playing && LiteModeAllows.animations()) {
-                invalidate();
+                MusicArt.drawOn(this);
             }
         }
     }

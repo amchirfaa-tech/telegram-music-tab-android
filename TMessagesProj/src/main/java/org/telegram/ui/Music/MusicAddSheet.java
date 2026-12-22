@@ -56,7 +56,7 @@ final class MusicAddSheet {
         actions.add(() -> fragment.presentFragment(MusicPickSongsActivity.forChat(UserConfig.getInstance(fragment.getCurrentAccount()).getClientUserId(), playlistId)));
 
         items.add(getString(R.string.MusicTabFromPhone));
-        icons.add(R.drawable.msg_media);
+        icons.add(R.drawable.msg2_folder);
         actions.add(() -> fragment.presentFragment(MusicPickSongsActivity.forPhone(playlistId)));
 
         final int[] iconArray = new int[icons.size()];

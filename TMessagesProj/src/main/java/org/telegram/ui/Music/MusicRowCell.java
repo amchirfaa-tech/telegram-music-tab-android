@@ -20,17 +20,22 @@ import android.widget.TextView;
 
 import org.telegram.messenger.AndroidUtilities;
 import org.telegram.messenger.LocaleController;
+import org.telegram.messenger.UserConfig;
 import org.telegram.messenger.music.MusicLibrary;
 import org.telegram.ui.ActionBar.Theme;
 import org.telegram.ui.Components.BackupImageView;
 import org.telegram.ui.Components.LayoutHelper;
 
-/** A playlist or artist row: a 48 dp cover (round for artists), a title and a subtitle. */
+import java.util.Collections;
+import java.util.List;
+
+/** A playlist or artist row: a 48 dp cover (round for artists), a title and a subtitle. Or the row for a new playlist. */
 @SuppressLint("ViewConstructor")
 public class MusicRowCell extends FrameLayout {
 
     private final Theme.ResourcesProvider resourcesProvider;
     private final BackupImageView image;
+    private final LinearLayout texts;
     private final TextView title;
     private final TextView subtitle;
     private final MusicAvatarsView live;
@@ -44,7 +49,7 @@ public class MusicRowCell extends FrameLayout {
         image = new BackupImageView(context);
         addView(image, LayoutHelper.createFrame(48, 48, Gravity.CENTER_VERTICAL | (LocaleController.isRTL ? Gravity.RIGHT : Gravity.LEFT), 14, 0, 14, 0));
 
-        final LinearLayout texts = new LinearLayout(context);
+        texts = new LinearLayout(context);
         texts.setOrientation(LinearLayout.VERTICAL);
         title = new TextView(context);
         title.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 16);
@@ -52,7 +57,6 @@ public class MusicRowCell extends FrameLayout {
         title.setSingleLine(true);
         title.setEllipsize(TextUtils.TruncateAt.END);
         title.setGravity(LocaleController.isRTL ? Gravity.RIGHT : Gravity.LEFT);
-        title.setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteBlackText, resourcesProvider));
         texts.addView(title, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
         subtitle = new TextView(context);
         subtitle.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 14);
@@ -61,9 +65,9 @@ public class MusicRowCell extends FrameLayout {
         subtitle.setGravity(LocaleController.isRTL ? Gravity.RIGHT : Gravity.LEFT);
         subtitle.setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteGrayText, resourcesProvider));
         texts.addView(subtitle, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 2, 0, 0));
-        addView(texts, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, Gravity.CENTER_VERTICAL, 76, 0, 72, 0));
+        addView(texts, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, Gravity.CENTER_VERTICAL));
 
-        live = new MusicAvatarsView(context, 22);
+        live = new MusicAvatarsView(context, 22).alignRight(!LocaleController.isRTL);
         addView(live, LayoutHelper.createFrame(64, 30, Gravity.CENTER_VERTICAL | (LocaleController.isRTL ? Gravity.LEFT : Gravity.RIGHT), 10, 0, 10, 0));
     }
 
@@ -75,28 +79,38 @@ public class MusicRowCell extends FrameLayout {
     public void setPlaylist(MusicLibrary.Playlist p, CharSequence sub, boolean divider) {
         image.setRoundRadius(dp(12));
         image.setImageDrawable(MusicArt.playlistCover(p, dp(12)));
-        title.setText(p.title);
-        subtitle.setText(sub);
-        final java.util.List<Long> listening = MusicLibrary.getInstance(org.telegram.messenger.UserConfig.selectedAccount).liveListeners(p);
-        if (p.isShared() && !listening.isEmpty()) {
-            live.setVisibility(VISIBLE);
-            live.setPeople(listening, true);
-        } else {
-            live.setVisibility(GONE);
-        }
-        needDivider = divider;
-        setContentDescription(p.title + ", " + sub);
-        invalidate();
+        set(p.title, sub, Theme.key_windowBackgroundWhiteBlackText, MusicLibrary.getInstance(UserConfig.selectedAccount).liveListeners(p), divider);
     }
 
     public void setArtist(String name, CharSequence sub, boolean divider) {
         image.setRoundRadius(dp(24));
         image.setImageDrawable(MusicArt.artistCover(name));
+        set(name, sub, Theme.key_windowBackgroundWhiteBlackText, Collections.emptyList(), divider);
+    }
+
+    /** An action in the place of a playlist: the same tile as the first card on the shelf. */
+    public void setNew(CharSequence text, boolean divider) {
+        final int accent = Theme.getColor(Theme.key_featuredStickers_addButton, resourcesProvider);
+        image.setRoundRadius(dp(12));
+        image.setImageDrawable(new MusicIcons.NewPlaylistDrawable(Theme.multAlpha(accent, 0.12f), accent, dp(12)));
+        set(text, null, Theme.key_windowBackgroundWhiteBlueText4, Collections.emptyList(), divider);
+    }
+
+    private void set(CharSequence name, CharSequence sub, int color, List<Long> listening, boolean divider) {
         title.setText(name);
+        title.setTextColor(Theme.getColor(color, resourcesProvider));
         subtitle.setText(sub);
-        live.setVisibility(GONE);
+        subtitle.setVisibility(sub == null ? GONE : VISIBLE);
+        live.setPeople(listening, true);
+        live.setVisibility(listening.isEmpty() ? GONE : VISIBLE);
+        // The lines end where the photos of those listening begin.
+        final int end = listening.isEmpty() ? dp(16) : dp(10 + 8) + live.peopleWidth();
+        final LayoutParams lp = (LayoutParams) texts.getLayoutParams();
+        lp.leftMargin = LocaleController.isRTL ? end : dp(76);
+        lp.rightMargin = LocaleController.isRTL ? dp(76) : end;
+        texts.requestLayout();
         needDivider = divider;
-        setContentDescription(name + ", " + sub);
+        setContentDescription(sub == null ? name : name + ", " + sub);
         invalidate();
     }
 

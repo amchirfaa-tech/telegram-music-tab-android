@@ -42,6 +42,25 @@ final class MusicNewPlaylist {
     private MusicNewPlaylist() {
     }
 
+    /** The first colour that fewest playlists have, so a new one can be told apart at a glance. */
+    private static int freshColor(MusicLibrary library) {
+        final int[] used = new int[MusicLibrary.PLAYLIST_HUES.length];
+        for (MusicLibrary.Playlist p : library.getPlaylists()) {
+            for (int i = 0; i < used.length; i++) {
+                if (p.hue1 == MusicLibrary.PLAYLIST_HUES[i]) {
+                    used[i]++;
+                }
+            }
+        }
+        int best = 0;
+        for (int i = 1; i < used.length; i++) {
+            if (used[i] < used[best]) {
+                best = i;
+            }
+        }
+        return best;
+    }
+
     static void show(BaseFragment fragment, List<MusicLibrary.Track> tracks) {
         final Context context = fragment.getParentActivity();
         if (context == null) {
@@ -50,7 +69,7 @@ final class MusicNewPlaylist {
         final Theme.ResourcesProvider rp = fragment.getResourceProvider();
         final MusicLibrary library = MusicLibrary.getInstance(fragment.getCurrentAccount());
         final int[] emoji = {0};
-        final int[] hue = {0};
+        final int[] hue = {freshColor(library)};
         final ArrayList<Long> members = new ArrayList<>();
 
         final LinearLayout layout = new LinearLayout(context);
@@ -89,6 +108,8 @@ final class MusicNewPlaylist {
             final int index = i;
             final TextView view = new TextView(context);
             view.setText(MusicLibrary.PLAYLIST_EMOJI[i]);
+            // The default colour is partly see-through, and emoji would be too.
+            view.setTextColor(Theme.getColor(Theme.key_dialogTextBlack, rp));
             view.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 22);
             view.setGravity(Gravity.CENTER);
             view.setContentDescription(MusicLibrary.PLAYLIST_EMOJI[i]);
@@ -123,7 +144,7 @@ final class MusicNewPlaylist {
                 }
                 updatePreview.run();
             });
-            frame.setBackground(i == 0 ? Theme.createRoundRectDrawable(dp(18), selectedBg) : null);
+            frame.setBackground(i == hue[0] ? Theme.createRoundRectDrawable(dp(18), selectedBg) : null);
             colorViews[i] = frame;
             colorRow.addView(frame, LayoutHelper.createLinear(36, 36, 0, 0, 6, 0));
         }

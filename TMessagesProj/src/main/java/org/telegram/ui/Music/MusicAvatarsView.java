@@ -19,13 +19,14 @@ import org.telegram.ui.ActionBar.Theme;
 import java.util.ArrayList;
 import java.util.List;
 
-/** Up to three overlapping member avatars, with a green ring for those listening now. */
+/** Up to three overlapping member avatars, with a green ring for those listening now. They start at the left edge. */
 @SuppressLint("ViewConstructor")
 public class MusicAvatarsView extends View {
 
     private final int sizeDp;
     private final ArrayList<MusicArt.UserAvatar> avatars = new ArrayList<>();
     private boolean live;
+    private boolean atRight;
     private final Paint ring = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint cut = new Paint(Paint.ANTI_ALIAS_FLAG);
 
@@ -56,6 +57,21 @@ public class MusicAvatarsView extends View {
         invalidate();
     }
 
+    /** For the end of a row: the avatars end at the right edge instead, also when there are fewer than three. */
+    MusicAvatarsView alignRight(boolean atRight) {
+        this.atRight = atRight;
+        return this;
+    }
+
+    /** How wide the avatars are together, in pixels. */
+    int peopleWidth() {
+        return avatars.isEmpty() ? 0 : dp(sizeDp) + (avatars.size() - 1) * step() + dp(6);
+    }
+
+    private int step() {
+        return (int) (dp(sizeDp) * 0.62f);
+    }
+
     @Override
     protected void onAttachedToWindow() {
         super.onAttachedToWindow();
@@ -75,10 +91,10 @@ public class MusicAvatarsView extends View {
     @Override
     protected void onDraw(Canvas canvas) {
         final int size = dp(sizeDp);
-        final int step = (int) (size * 0.62f);
+        final int start = atRight ? getWidth() - peopleWidth() : 0;
         final float cy = getHeight() / 2f;
         for (int i = avatars.size() - 1; i >= 0; i--) {
-            final int left = i * step + dp(3);
+            final int left = start + i * step() + dp(3);
             final float cx = left + size / 2f;
             canvas.drawCircle(cx, cy, size / 2f + dp(2.5f), cut);
             final MusicArt.UserAvatar drawable = avatars.get(i);

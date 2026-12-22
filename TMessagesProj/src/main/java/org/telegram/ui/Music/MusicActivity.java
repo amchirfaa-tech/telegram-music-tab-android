@@ -99,8 +99,7 @@ public class MusicActivity extends BaseFragment implements MainTabsActivity.TabF
     private static final int TYPE_LIVE = 12;
 
     private static final int ACTION_ADD_MUSIC = 1;
-    private static final int ACTION_NEW_PLAYLIST = 2;
-    private static final int ACTION_SHUFFLE = 3;
+    private static final int ACTION_SHUFFLE = 2;
 
     private static final class Row {
         final int type;
@@ -331,7 +330,7 @@ public class MusicActivity extends BaseFragment implements MainTabsActivity.TabF
     @Override
     public void onCloudError(MusicLibrary.Playlist p, String text) {
         if (text != null && fragmentView != null && fragmentView.isShown()) {
-            BulletinFactory.of(this).createSimpleBulletin(R.raw.error, text).show();
+            BulletinFactory.of(this).createSimpleBulletin(R.raw.error, text, MusicPlaylistActivity.MESSAGE_LINES).show();
         }
     }
 
@@ -409,7 +408,7 @@ public class MusicActivity extends BaseFragment implements MainTabsActivity.TabF
     @Override
     public void onMusicPlayerProgress() {
         if (miniPlayer != null && miniPlayer.getVisibility() == View.VISIBLE) {
-            miniPlayer.invalidate();
+            miniPlayer.updateProgress();
         }
     }
 
@@ -532,8 +531,11 @@ public class MusicActivity extends BaseFragment implements MainTabsActivity.TabF
     }
 
     private void fillPlaylists() {
-        addAction(ACTION_NEW_PLAYLIST, getString(R.string.MusicTabNewPlaylist), R.drawable.msg_add, !library.getPlaylists().isEmpty());
         final List<MusicLibrary.Playlist> playlists = library.getPlaylists();
+        // Without a playlist, the row makes a new one.
+        final Row fresh = new Row(TYPE_PLAYLIST);
+        fresh.divider = !playlists.isEmpty();
+        rows.add(fresh);
         for (int i = 0; i < playlists.size(); i++) {
             final Row row = new Row(TYPE_PLAYLIST);
             row.data = playlists.get(i);
@@ -568,7 +570,7 @@ public class MusicActivity extends BaseFragment implements MainTabsActivity.TabF
             rows.add(row);
         }
         final Row info = new Row(TYPE_INFO);
-        info.text = getString(albums.isEmpty() ? R.string.MusicTabNoAlbums : R.string.MusicTabAlbumsInfo);
+        info.text = getString(R.string.MusicTabAlbumsInfo);
         rows.add(info);
     }
 
@@ -636,6 +638,8 @@ public class MusicActivity extends BaseFragment implements MainTabsActivity.TabF
             } else {
                 player.play(MusicPlayer.CONTEXT_LIBRARY, library.getLibraryTracks(), track, 0);
             }
+        } else if (row.type == TYPE_PLAYLIST && row.data == null) {
+            MusicNewPlaylist.show(this, null);
         } else if (row.type == TYPE_PLAYLIST) {
             openPlaylist((MusicLibrary.Playlist) row.data, false);
         } else if (row.type == TYPE_ARTIST) {
@@ -643,8 +647,6 @@ public class MusicActivity extends BaseFragment implements MainTabsActivity.TabF
         } else if (row.type == TYPE_ACTION) {
             if (row.id == ACTION_ADD_MUSIC) {
                 MusicAddSheet.show(this, null);
-            } else if (row.id == ACTION_NEW_PLAYLIST) {
-                MusicNewPlaylist.show(this, null);
             } else if (row.id == ACTION_SHUFFLE) {
                 final ArrayList<MusicLibrary.Track> shuffled = new ArrayList<>(library.getLibraryTracks());
                 Collections.shuffle(shuffled);
@@ -757,6 +759,8 @@ public class MusicActivity extends BaseFragment implements MainTabsActivity.TabF
         private final RectF rect = new RectF();
 
         private ImageView nextButton;
+        /** Where the progress line ends, in whole pixels. */
+        private int progressEnd;
 
         void updateColors() {
             setBackground(Theme.createRoundRectDrawable(dp(16), getThemedColor(Theme.key_windowBackgroundWhite)));
@@ -840,15 +844,27 @@ public class MusicActivity extends BaseFragment implements MainTabsActivity.TabF
         @Override
         protected void onDraw(Canvas canvas) {
             super.onDraw(canvas);
-            final double duration = player.duration();
-            final float progress = duration > 0 ? (float) Math.min(1, player.position() / duration) : 0;
+            progressEnd = findProgressEnd();
             final float left = dp(16);
             final float right = getWidth() - dp(16);
             final float y = getHeight() - dp(3);
             rect.set(left, y, right, y + dp(2));
             canvas.drawRoundRect(rect, dp(1), dp(1), trackPaint);
-            rect.set(left, y, left + (right - left) * progress, y + dp(2));
+            rect.set(left, y, progressEnd, y + dp(2));
             canvas.drawRoundRect(rect, dp(1), dp(1), progressPaint);
+        }
+
+        private int findProgressEnd() {
+            final double duration = player.duration();
+            final double progress = duration > 0 ? Math.min(1, player.position() / duration) : 0;
+            return dp(16) + (int) Math.round((getWidth() - dp(32)) * progress);
+        }
+
+        /** Progress comes far more often than the line grows by a pixel. */
+        void updateProgress() {
+            if (findProgressEnd() != progressEnd) {
+                invalidate();
+            }
         }
     }
 
@@ -964,7 +980,11 @@ public class MusicActivity extends BaseFragment implements MainTabsActivity.TabF
                 }
                 case TYPE_PLAYLIST: {
                     final MusicLibrary.Playlist p = (MusicLibrary.Playlist) row.data;
-                    ((MusicRowCell) holder.itemView).setPlaylist(p, playlistSubtitle(p), row.divider);
+                    if (p == null) {
+                        ((MusicRowCell) holder.itemView).setNew(getString(R.string.MusicTabNewPlaylist), row.divider);
+                    } else {
+                        ((MusicRowCell) holder.itemView).setPlaylist(p, playlistSubtitle(p), row.divider);
+                    }
                     break;
                 }
                 case TYPE_ARTIST: {
@@ -1094,6 +1114,7 @@ public class MusicActivity extends BaseFragment implements MainTabsActivity.TabF
     /** "Maya, Leo and Nora are listening" with a way to join them. */
     private class LiveBannerView extends FrameLayout {
         private final MusicAvatarsView avatars;
+        private final LinearLayout texts;
         private final TextView title;
         private final TextView subtitle;
         private final TextView join;
@@ -1103,7 +1124,7 @@ public class MusicActivity extends BaseFragment implements MainTabsActivity.TabF
             avatars = new MusicAvatarsView(context, 30);
             addView(avatars, LayoutHelper.createFrame(76, 36, Gravity.CENTER_VERTICAL | Gravity.LEFT, 14, 0, 0, 0));
 
-            final LinearLayout texts = new LinearLayout(context);
+            texts = new LinearLayout(context);
             texts.setOrientation(LinearLayout.VERTICAL);
             title = new TextView(context);
             title.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 15);
@@ -1134,9 +1155,12 @@ public class MusicActivity extends BaseFragment implements MainTabsActivity.TabF
         void set(MusicLibrary.Playlist p) {
             final List<Long> live = library.liveListeners(p);
             avatars.setPeople(live, true);
+            // The names stand next to the photos, whether there is one or three.
+            ((LayoutParams) texts.getLayoutParams()).leftMargin = dp(14) + avatars.peopleWidth() + dp(10);
+            texts.requestLayout();
             // Read as one sentence over two lines: "Maya, Leo and 2 others / listening to 🎉 Today's Party".
             title.setText(MusicFormat.joinNames(live));
-            subtitle.setText(LocaleController.formatString(R.string.MusicTabListeningTo, p.emoji + " " + p.title));
+            subtitle.setText(LocaleController.formatString(R.string.MusicTabListeningTo, MusicArt.titleOf(p)));
             setContentDescription(MusicFormat.listening(live) + ", " + p.title);
             join.setOnClickListener(v -> openPlaylist(p, true));
         }

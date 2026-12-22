@@ -104,6 +104,42 @@ public class MusicRanksTest {
         assertEquals("EBCAD", order.toString());
     }
 
+    @Test
+    public void aMoveBetweenNeighboursWithoutRoomSaysSo() {
+        final ArrayList<Item> items = new ArrayList<>(Arrays.asList(new Item("a", "F"), new Item("b", "V"), new Item("c", "V"), new Item("d", "k")));
+        // Between two items with the same rank there is no rank to give.
+        assertEquals(null, MusicRanks.forMove(items, 0, 1));
+        assertEquals(null, MusicRanks.forMove(items, 3, 2));
+        // Elsewhere in the same list there is.
+        assertTrue(MusicRanks.forMove(items, 0, 3).compareTo("k") > 0);
+        // A damaged rank gives none either, instead of an error.
+        for (String broken : new String[]{"", "V0", "~", "é"}) {
+            assertFalse(MusicRanks.isValid(broken));
+            assertEquals(null, MusicRanks.forMove(new ArrayList<>(Arrays.asList(new Item("a", broken), new Item("b", "V"), new Item("c", "k"))), 2, 1));
+        }
+        assertFalse(MusicRanks.isValid(null));
+        assertTrue(MusicRanks.isValid("V"));
+    }
+
+    @Test
+    public void afreshRankedListIsInOrderWithRoomEverywhere() {
+        for (int n : new int[]{0, 1, 2, 5, 61, 62, 63, 500, 3843, 3844, 5000}) {
+            final List<String> ranks = MusicRanks.even(n);
+            assertEquals(n, ranks.size());
+            for (int i = 0; i < n; i++) {
+                final String rank = ranks.get(i);
+                assertTrue(rank, MusicRanks.isValid(rank));
+                assertTrue("short: " + rank, rank.length() <= 4);
+                final String before = i == 0 ? null : ranks.get(i - 1);
+                if (before != null) {
+                    assertTrue(before + " < " + rank, before.compareTo(rank) < 0);
+                }
+                final String mid = MusicRanks.between(before, rank);
+                assertTrue(mid.compareTo(rank) < 0 && (before == null || before.compareTo(mid) < 0));
+            }
+        }
+    }
+
     @Test(expected = IllegalArgumentException.class)
     public void reversedNeighboursAreRejected() {
         final List<String> ranks = MusicRanks.after(null, 2);
