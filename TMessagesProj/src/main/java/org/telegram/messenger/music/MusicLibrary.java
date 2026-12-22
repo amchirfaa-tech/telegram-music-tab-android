@@ -15,6 +15,7 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 import org.telegram.messenger.AndroidUtilities;
 import org.telegram.messenger.ApplicationLoader;
+import org.telegram.messenger.ChatObject;
 import org.telegram.messenger.FileLoader;
 import org.telegram.messenger.FileLog;
 import org.telegram.messenger.MessageObject;
@@ -202,6 +203,13 @@ public class MusicLibrary {
         boolean keepOrder;
         /** The group has no card yet: sharing was cut short. */
         boolean cardPending;
+        /**
+         * The playlist's own picture: a file in {@link #photosDir}, or null. A shared playlist has none of its own, its
+         * group's photo is its picture.
+         */
+        String photo;
+        /** The playlist was shared a moment ago and its group is still to get {@link #photo}. */
+        boolean photoPending;
 
         public boolean isShared() {
             return chatId != 0;
@@ -219,9 +227,9 @@ public class MusicLibrary {
             return false;
         }
 
-        /** Whether something is left to do in the group: songs or a card to post, or this user's session to close. */
+        /** Whether something is left to do in the group: songs, a card or a picture to post, or this user's session to close. */
         boolean isUnfinished() {
-            return isShared() && (cardPending || myLiveMsgId != 0 || isPosting());
+            return isShared() && (cardPending || photoPending || myLiveMsgId != 0 || isPosting());
         }
 
         public List<Item> sortedItems() {
@@ -977,17 +985,130 @@ public class MusicLibrary {
         return p;
     }
 
-    public void renamePlaylist(Playlist p, String title) {
+    /** A new name and look for a playlist on this phone. */
+    public void editPlaylist(Playlist p, String title, String emoji, int hue1, int hue2) {
         if (p == null || TextUtils.isEmpty(title)) {
             return;
         }
         p.title = title.trim();
+        if (!TextUtils.isEmpty(emoji)) {
+            p.emoji = emoji;
+        }
+        p.hue1 = hue1;
+        p.hue2 = hue2;
         touch(p);
     }
 
     private void touch(Playlist p) {
         p.updatedAt = System.currentTimeMillis();
         changed();
+    }
+
+    // ------------------------------------------------------------------ playlist pictures
+
+    /** What a playlist shows as its picture. */
+    public static final int PICTURE_COVER = 0;
+    public static final int PICTURE_OWN = 1;
+    public static final int PICTURE_GROUP = 2;
+
+    /**
+     * A shared playlist and its group are one, so they have one picture: the group's photo. Until the group has the one
+     * the playlist came with, the playlist's own shows. Without a picture it is the emoji cover.
+     */
+    static int pictureKind(boolean shared, boolean hasOwn, boolean ownPending, boolean groupHasPhoto) {
+        if (shared) {
+            return hasOwn && ownPending ? PICTURE_OWN : groupHasPhoto ? PICTURE_GROUP : PICTURE_COVER;
+        }
+        return hasOwn ? PICTURE_OWN : PICTURE_COVER;
+    }
+
+    public int pictureKind(Playlist p) {
+        return pictureKind(p.isShared(), p.photo != null, p.photoPending, ChatObject.hasPhoto(MusicCloud.getInstance(currentAccount).getChat(p)));
+    }
+
+    private File photosDir() {
+        return new File(ApplicationLoader.getFilesDirFixed(), "music_photos_" + currentAccount);
+    }
+
+    /** The file of the playlist's own picture, or null. */
+    public File photoFile(Playlist p) {
+        return p == null || p.photo == null ? null : new File(photosDir(), p.photo);
+    }
+
+    /**
+     * Gives a playlist on this phone a picture, or takes it away (null). The picture is copied: the one that was chosen
+     * lies in the cache, which can be cleared at any time.
+     */
+    public void setPhoto(Playlist p, File source, Runnable done) {
+        if (source == null) {
+            setPhoto(p, null);
+            if (done != null) {
+                done.run();
+            }
+            return;
+        }
+        final File dir = photosDir();
+        // A new name every time, so that nothing shows the old picture from memory.
+        final String name = newId("ph_") + ".jpg";
+        Utilities.globalQueue.postRunnable(() -> {
+            dir.mkdirs();
+            final boolean copied = AndroidUtilities.copyFileSafe(source, new File(dir, name));
+            AndroidUtilities.runOnUIThread(() -> {
+                if (copied) {
+                    setPhoto(p, name);
+                }
+                if (done != null) {
+                    done.run();
+                }
+            });
+        });
+    }
+
+    private void setPhoto(Playlist p, String name) {
+        // Shared meanwhile: the group's photo is its picture now.
+        if (p.isShared() || TextUtils.equals(p.photo, name)) {
+            return;
+        }
+        p.photo = name;
+        touch(p);
+    }
+
+    /** The group has the playlist's picture now, or did not take it: from here on the group's photo is its picture. */
+    void dropPhoto(Playlist p) {
+        p.photo = null;
+        p.photoPending = false;
+        touch(p);
+    }
+
+    /**
+     * Deletes the pictures no playlist has any more. Done when Music starts, not when a picture is replaced: a deleted
+     * playlist can come back with Undo.
+     */
+    private void deleteUnusedPhotos() {
+        final File dir = photosDir();
+        final List<String> unused = matchPhotos(playlists.values(), dir.list());
+        if (!unused.isEmpty()) {
+            Utilities.globalQueue.postRunnable(() -> {
+                for (String name : unused) {
+                    new File(dir, name).delete();
+                }
+            });
+        }
+    }
+
+    /** Takes pictures whose file is gone from their playlists, and returns the files that are no playlist's picture. */
+    static List<String> matchPhotos(Collection<Playlist> playlists, String[] files) {
+        final ArrayList<String> unused = new ArrayList<>();
+        if (files != null) {
+            Collections.addAll(unused, files);
+        }
+        for (Playlist p : playlists) {
+            if (p.photo != null && !unused.remove(p.photo)) {
+                p.photo = null;
+                p.photoPending = false;
+            }
+        }
+        return unused;
     }
 
     public static final class DeletedPlaylist {
@@ -1261,7 +1382,7 @@ public class MusicLibrary {
 
     /** Splits a group title like "🎉 Party" into its emoji and name. */
     static String[] splitTitle(String title) {
-        if (TextUtils.isEmpty(title)) {
+        if (title == null || title.isEmpty()) {
             return new String[]{null, ""};
         }
         final String t = title.trim();
@@ -1281,6 +1402,7 @@ public class MusicLibrary {
         setHome(p, chatId);
         p.keepOrder = true;
         p.cardPending = true;
+        p.photoPending = p.photo != null;
         touch(p);
     }
 
@@ -1295,6 +1417,7 @@ public class MusicLibrary {
         p.together = false;
         p.keepOrder = false;
         p.cardPending = false;
+        p.photoPending = false;
         p.orderIds.clear();
         p.orderT = 0;
         p.orderBy = 0;
@@ -1320,7 +1443,7 @@ public class MusicLibrary {
         p.id = newId("pl_");
         p.chatId = chatId;
         final String[] parts = splitTitle(groupTitle);
-        p.emoji = !TextUtils.isEmpty(emoji) ? emoji : parts[0] != null ? parts[0] : PLAYLIST_EMOJI[0];
+        p.emoji = sharedEmoji(groupTitle, emoji, PLAYLIST_EMOJI[0]);
         p.title = TextUtils.isEmpty(parts[1]) ? "Playlist" : parts[1];
         final int seed = (int) (Math.abs(chatId) % PLAYLIST_HUES.length);
         p.hue1 = hue1 >= 0 ? hue1 : PLAYLIST_HUES[seed];
@@ -1360,7 +1483,7 @@ public class MusicLibrary {
         }
         final String[] parts = splitTitle(groupTitle);
         final String title = TextUtils.isEmpty(parts[1]) ? p.title : parts[1];
-        final String emoji = parts[0] != null ? parts[0] : p.emoji;
+        final String emoji = sharedEmoji(groupTitle, null, p.emoji);
         if (!TextUtils.equals(title, p.title) || !TextUtils.equals(emoji, p.emoji)) {
             p.title = title;
             p.emoji = emoji;
@@ -1368,9 +1491,19 @@ public class MusicLibrary {
         }
     }
 
-    void applyCard(Playlist p, String emoji, int hue1, int hue2) {
+    /**
+     * A shared playlist's emoji. The one in the group's name counts: every admin can change the name, but only its author
+     * the card. The card's is for a group whose name has none.
+     */
+    static String sharedEmoji(String groupTitle, String cardEmoji, String otherwise) {
+        final String inTitle = splitTitle(groupTitle)[0];
+        return inTitle != null ? inTitle : cardEmoji != null && !cardEmoji.isEmpty() ? cardEmoji : otherwise;
+    }
+
+    void applyCard(Playlist p, String groupTitle, String cardEmoji, int hue1, int hue2) {
         boolean changed = false;
-        if (!TextUtils.isEmpty(emoji) && !emoji.equals(p.emoji)) {
+        final String emoji = sharedEmoji(groupTitle, cardEmoji, p.emoji);
+        if (!TextUtils.equals(emoji, p.emoji)) {
             p.emoji = emoji;
             changed = true;
         }
@@ -1899,6 +2032,10 @@ public class MusicLibrary {
             o.put("myLiveMsgId", p.myLiveMsgId);
             o.put("keepOrder", p.keepOrder);
             o.put("cardPending", p.cardPending);
+            if (p.photo != null) {
+                o.put("photo", p.photo);
+                o.put("photoPending", p.photoPending);
+            }
             final JSONArray items = new JSONArray();
             for (Item item : p.items) {
                 final JSONObject io = new JSONObject();
@@ -2009,6 +2146,8 @@ public class MusicLibrary {
                 p.myLiveMsgId = o.optInt("myLiveMsgId");
                 p.keepOrder = p.chatId != 0 && o.optBoolean("keepOrder");
                 p.cardPending = p.chatId != 0 && o.optBoolean("cardPending");
+                p.photo = optString(o, "photo");
+                p.photoPending = p.photo != null && p.chatId != 0 && o.optBoolean("photoPending");
                 boolean ranksValid = true;
                 final JSONArray items = o.optJSONArray("items");
                 for (int k = 0; items != null && k < items.length(); k++) {
@@ -2043,6 +2182,7 @@ public class MusicLibrary {
             for (int i = 0; dismissed != null && i < dismissed.length(); i++) {
                 dismissedChats.add(dismissed.getLong(i));
             }
+            deleteUnusedPhotos();
         } catch (Exception e) {
             FileLog.e(e);
         }

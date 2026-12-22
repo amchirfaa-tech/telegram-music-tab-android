@@ -12,7 +12,6 @@ import android.animation.ValueAnimator;
 import android.annotation.SuppressLint;
 import android.content.Context;
 import android.os.Bundle;
-import android.text.InputType;
 import android.text.TextUtils;
 import android.util.TypedValue;
 import android.view.Gravity;
@@ -40,7 +39,6 @@ import org.telegram.messenger.UserConfig;
 import org.telegram.messenger.music.MusicLibrary;
 import org.telegram.messenger.music.MusicPlayer;
 import org.telegram.messenger.music.MusicCloud;
-import org.telegram.messenger.music.MusicSync;
 import org.telegram.tgnet.ConnectionsManager;
 import org.telegram.tgnet.TLObject;
 import org.telegram.tgnet.TLRPC;
@@ -53,8 +51,8 @@ import org.telegram.ui.ActionBar.BaseFragment;
 import org.telegram.ui.ActionBar.EdgeToEdgeSupportMode;
 import org.telegram.ui.ActionBar.Theme;
 import org.telegram.ui.ChatActivity;
+import org.telegram.ui.Components.BackupImageView;
 import org.telegram.ui.Components.BulletinFactory;
-import org.telegram.ui.Components.EditTextBoldCursor;
 import org.telegram.ui.Components.ItemOptions;
 import org.telegram.ui.Components.LayoutHelper;
 import org.telegram.ui.Components.PlayPauseDrawable;
@@ -62,6 +60,7 @@ import org.telegram.ui.Components.RecyclerListView;
 import org.telegram.ui.Components.SeekBarView;
 import org.telegram.ui.DialogsActivity;
 import org.telegram.ui.GroupCreateActivity;
+import org.telegram.ui.ProfileActivity;
 
 import java.util.ArrayList;
 import java.util.Collections;
@@ -77,7 +76,7 @@ import java.util.List;
  */
 public class MusicPlaylistActivity extends BaseFragment implements MusicLibrary.Listener, MusicPlayer.Listener, MusicCloud.Listener, NotificationCenter.NotificationCenterDelegate {
 
-    private static final int MENU_RENAME = 1;
+    private static final int MENU_EDIT = 1;
     private static final int MENU_SHARE_TO_GROUP = 2;
     private static final int MENU_OPEN_GROUP = 3;
     private static final int MENU_DELETE = 8;
@@ -99,6 +98,8 @@ public class MusicPlaylistActivity extends BaseFragment implements MusicLibrary.
     private boolean sharing;
     private MusicLibrary.Playlist playlist;
 
+    private View header;
+    private BackupImageView headerCover;
     private StageView stage;
     private FrameLayout panel;
     private TextView panelTitle;
@@ -209,6 +210,9 @@ public class MusicPlaylistActivity extends BaseFragment implements MusicLibrary.
         actionBar.setBackgroundColor(0);
         actionBar.setCastShadows(false);
         actionBar.setBackButtonImage(R.drawable.ic_ab_back);
+        actionBar.addView(header = createHeader(context), 0, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.MATCH_PARENT, Gravity.TOP | Gravity.LEFT, 54, 0, 54, 0));
+        actionBar.setAdditionalTextLeft(dp(32));
+        actionBar.setTitleRightMargin(dp(32));
         applyStageHeaderColors();
         actionBar.setActionBarMenuOnItemClick(new ActionBar.ActionBarMenuOnItemClick() {
             @Override
@@ -219,7 +223,7 @@ public class MusicPlaylistActivity extends BaseFragment implements MusicLibrary.
         final ActionBarMenu menu = actionBar.createMenu();
         final ActionBarMenuItem other = menu.addItem(0, R.drawable.ic_ab_other);
         other.setContentDescription(getString(R.string.AccDescrMoreOptions));
-        other.addSubItem(MENU_RENAME, R.drawable.msg_edit, getString(R.string.MusicTabRename));
+        other.addSubItem(MENU_EDIT, R.drawable.msg_edit, getString(R.string.MusicTabEditPlaylist));
         other.addSubItem(MENU_SHARE_TO_GROUP, R.drawable.msg_groups, getString(R.string.MusicTabShareToGroup));
         other.addSubItem(MENU_OPEN_GROUP, R.drawable.msg_groups, getString(R.string.MusicTabOpenGroupChat));
         final ActionBarMenuSubItem deleteItem = other.addSubItem(MENU_DELETE, R.drawable.msg_delete, getString(R.string.MusicTabDeletePlaylist));
@@ -410,6 +414,36 @@ public class MusicPlaylistActivity extends BaseFragment implements MusicLibrary.
             AndroidUtilities.runOnUIThread(this::join, 350);
         }
         return fragmentView;
+    }
+
+    /** The playlist's picture, beside its name, as in a chat. Telegram's header draws the name itself. */
+    private View createHeader(Context context) {
+        headerCover = new BackupImageView(context);
+        final FrameLayout view = new FrameLayout(context) {
+            @Override
+            protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
+                // The header is lower on a phone held sideways, and reaches up under the status bar.
+                ((LayoutParams) headerCover.getLayoutParams()).bottomMargin = (ActionBar.getCurrentActionBarHeight() - dp(38)) / 2;
+                super.onMeasure(widthMeasureSpec, heightMeasureSpec);
+            }
+        };
+        view.addView(headerCover, LayoutHelper.createFrame(38, 38, Gravity.BOTTOM | Gravity.LEFT, 2, 0, 0, 0));
+        view.setOnClickListener(v -> openProfile());
+        return view;
+    }
+
+    /** A shared playlist's profile is its group's. One on this phone has only a picture and a name to show. */
+    private void openProfile() {
+        presentFragment(playlist.isShared() ? ProfileActivity.of(-playlist.chatId) : MusicEditPlaylistActivity.of(playlist));
+    }
+
+    private void updateHeader() {
+        final CharSequence line = membersLine();
+        actionBar.setTitle(playlist.title);
+        actionBar.setSubtitle(line);
+        if (header != null) {
+            header.setContentDescription(playlist.title + ", " + line);
+        }
     }
 
     // ------------------------------------------------------------------ the rising tracklist
@@ -652,9 +686,9 @@ public class MusicPlaylistActivity extends BaseFragment implements MusicLibrary.
                 ? getString(R.string.MusicTabNoSongsYet)
                 : LocaleController.formatPluralString("MusicTabSongsCount", tracks.size()) + ", " + MusicLibrary.formatTotal(library.totalDuration(tracks)));
         }
-        actionBar.setTitle(MusicArt.titleOf(playlist));
-        actionBar.setSubtitle(membersLine());
+        updateHeader();
         if (stage != null) {
+            MusicArt.setPlaylistCover(headerCover, currentAccount, playlist, 38, 10);
             stage.update(animated);
         }
         // The small play button shows only while this playlist plays.
@@ -686,7 +720,7 @@ public class MusicPlaylistActivity extends BaseFragment implements MusicLibrary.
             stage.update(true);
         }
         applySheet();
-        actionBar.setSubtitle(membersLine());
+        updateHeader();
         if (listView != null) {
             final MusicLibrary.Item current = currentItem();
             for (int i = 0; i < listView.getChildCount(); i++) {
@@ -944,8 +978,15 @@ public class MusicPlaylistActivity extends BaseFragment implements MusicLibrary.
             }
             final AlertDialog.Builder builder = new AlertDialog.Builder(fragment.getParentActivity(), resourceProvider);
             builder.setTitle(getString(R.string.MusicTabShareToGroup));
-            builder.setMessage(AndroidUtilities.replaceTags(LocaleController.formatString(R.string.MusicTabShareToGroupText,
-                chat == null ? "" : chat.title, LocaleController.formatPluralString("MusicTabSongsCount", playlist.items.size()))));
+            String text = LocaleController.formatString(R.string.MusicTabShareToGroupText,
+                chat == null ? "" : chat.title, LocaleController.formatPluralString("MusicTabSongsCount", playlist.items.size()));
+            // From then on the two have one picture.
+            if (ChatObject.hasPhoto(chat)) {
+                text += " " + getString(R.string.MusicTabTakesGroupPhoto);
+            } else if (library.photoFile(playlist) != null && chat != null && ChatObject.canChangeChatInfo(chat)) {
+                text += " " + getString(R.string.MusicTabGroupTakesPhoto);
+            }
+            builder.setMessage(AndroidUtilities.replaceTags(text));
             builder.setPositiveButton(getString(R.string.MusicTabShare), (d, w) -> {
                 fragment.finishFragment();
                 setSharing(true);
@@ -1063,12 +1104,12 @@ public class MusicPlaylistActivity extends BaseFragment implements MusicLibrary.
     private void onMenu(int id) {
         if (id == -1) {
             finishFragment();
-        } else if (id == MENU_RENAME) {
-            if (playlist.isShared() && !cloud.canRename(playlist)) {
-                BulletinFactory.of(this).createSimpleBulletin(R.raw.info, getString(R.string.MusicTabOnlyAdminsRename)).show();
-                return;
+        } else if (id == MENU_EDIT) {
+            if (cloud.canEdit(playlist)) {
+                presentFragment(MusicEditPlaylistActivity.of(playlist));
+            } else {
+                BulletinFactory.of(this).createSimpleBulletin(R.raw.info, getString(R.string.MusicTabOnlyAdminsEdit), MESSAGE_LINES).show();
             }
-            rename();
         } else if (id == MENU_SHARE_TO_GROUP) {
             pickGroupChat();
         } else if (id == MENU_OPEN_GROUP) {
@@ -1078,47 +1119,10 @@ public class MusicPlaylistActivity extends BaseFragment implements MusicLibrary.
                 player.leave(playlist);
             }
             final MusicLibrary.DeletedPlaylist deleted = library.deletePlaylist(playlist);
-            BulletinFactory.global().createUndoBulletin(LocaleController.formatString(playlist.isShared() ? R.string.MusicTabSharedRemoved : R.string.MusicTabPlaylistDeleted, playlist.title), () -> library.restorePlaylist(deleted), null).show();
+            final String text = LocaleController.formatString(playlist.isShared() ? R.string.MusicTabSharedRemoved : R.string.MusicTabPlaylistDeleted, playlist.title);
+            // The library tells its listeners first, and this screen closes: the message is for the one below.
+            AndroidUtilities.runOnUIThread(() -> BulletinFactory.global().createUndoBulletin(text, () -> library.restorePlaylist(deleted), null).show());
         }
-    }
-
-    private void rename() {
-        final Context context = getParentActivity();
-        if (context == null) {
-            return;
-        }
-        final EditTextBoldCursor field = new EditTextBoldCursor(context);
-        field.setText(playlist.title);
-        field.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 18);
-        field.setTextColor(getThemedColor(Theme.key_dialogTextBlack));
-        field.setSingleLine(true);
-        field.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
-        field.setBackground(null);
-        field.setLineColors(getThemedColor(Theme.key_dialogInputField), getThemedColor(Theme.key_dialogInputFieldActivated), getThemedColor(Theme.key_text_RedBold));
-        field.setCursorColor(getThemedColor(Theme.key_dialogTextBlack));
-        field.setPadding(0, dp(4), 0, dp(8));
-        final FrameLayout frame = new FrameLayout(context);
-        frame.addView(field, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, 40, Gravity.TOP, 24, 4, 24, 4));
-        final AlertDialog.Builder builder = new AlertDialog.Builder(context, resourceProvider);
-        builder.setTitle(getString(R.string.MusicTabRename));
-        builder.setView(frame);
-        builder.setPositiveButton(getString(R.string.Done), (dialog, which) -> {
-            final String title = field.getText().toString().trim();
-            if (TextUtils.isEmpty(title)) {
-                return;
-            }
-            if (playlist.isShared()) {
-                // The group's title is the playlist's name: everyone sees the change.
-                cloud.rename(playlist, title);
-            } else {
-                library.renamePlaylist(playlist, title);
-            }
-        });
-        builder.setNegativeButton(getString(R.string.Cancel), null);
-        showDialog(builder.create());
-        field.requestFocus();
-        field.setSelection(field.length());
-        AndroidUtilities.runOnUIThread(() -> AndroidUtilities.showKeyboard(field), 200);
     }
 
     private void showItemOptions(View anchor, MusicLibrary.Item item) {
@@ -1130,7 +1134,7 @@ public class MusicPlaylistActivity extends BaseFragment implements MusicLibrary.
         if (playlist.isShared() && !item.isPosted() && item.refused) {
             options.add(R.drawable.msg_retry, getString(R.string.MusicTabPostAgain), () -> cloud.postAgain(playlist));
         }
-        options.add(R.drawable.msg_add, getString(R.string.MusicTabAddToPlaylist), () -> MusicNewPlaylist.pickPlaylist(this, Collections.singletonList(track)));
+        options.add(R.drawable.msg_add, getString(R.string.MusicTabAddToPlaylist), () -> MusicPlaylistPicker.show(this, Collections.singletonList(track)));
         final boolean inGroup = playlist.isShared() && item.isPosted();
         final long showDialogId = inGroup ? -playlist.chatId : track.dialogId;
         final int showMessageId = inGroup ? item.messageId : track.messageId;
@@ -1216,7 +1220,7 @@ public class MusicPlaylistActivity extends BaseFragment implements MusicLibrary.
             final CharSequence line = !waits ? MusicFormat.artistAddedBy(track, item.addedBy, shared)
                 : getString(item.refused ? R.string.MusicTabNotPosted : R.string.MusicTabPosting);
             // No dividers: rows sit on the sheet like tiles, and the playing one gets a rounded tint.
-            cell.set(track, library.getMessageObject(track), line, by, false);
+            cell.set(track, library.getMessageObject(track), playlist, line, by, false);
             cell.setWaiting(waits);
             cell.setCurrent(item == currentItem(), player.isPlaying());
             cell.setHighlighted(library.recentlyAdded.contains(item.id));
@@ -1805,7 +1809,7 @@ public class MusicPlaylistActivity extends BaseFragment implements MusicLibrary.
 
             // song or ways to start
             if (active && track != null) {
-                art.showSong(track, library.getMessageObject(track));
+                art.showSong(track, library.getMessageObject(track), MusicPhoto.of(currentAccount, playlist));
                 held = player.isHeld(playlist);
                 setTextIfChanged(songTitle, TextUtils.isEmpty(track.title) ? getString(R.string.AudioUnknownTitle) : track.title);
                 final MusicLibrary.Item item = player.currentItem(playlist);
@@ -1826,7 +1830,7 @@ public class MusicPlaylistActivity extends BaseFragment implements MusicLibrary.
                 updateProgress();
             } else {
                 held = false;
-                art.showPlaylist(playlist.hue1, playlist.hue2, playlist.emoji);
+                art.showPlaylist(playlist, MusicPhoto.of(currentAccount, playlist));
                 updateWaysToStart(shared, live);
             }
             if (wasActive != active) {

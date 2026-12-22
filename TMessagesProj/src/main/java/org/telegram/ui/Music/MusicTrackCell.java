@@ -150,10 +150,11 @@ public class MusicTrackCell extends FrameLayout {
     }
 
     /**
+     * @param playlist  the playlist this is a row of, whose picture stands in for a missing cover; or null
      * @param subtitle  artist, or artist and who added the song
      * @param addedBy   shows that member's avatar before the subtitle, 0 for none
      */
-    public void set(MusicLibrary.Track track, MessageObject messageObject, CharSequence subtitle, long addedBy, boolean divider) {
+    public void set(MusicLibrary.Track track, MessageObject messageObject, MusicLibrary.Playlist playlist, CharSequence subtitle, long addedBy, boolean divider) {
         titleView.setText(track == null ? "" : (TextUtils.isEmpty(track.title) ? LocaleController.getString(R.string.AudioUnknownTitle) : track.title));
         subtitleView.setText(subtitle);
         if (byAvatar != null && (addedBy == 0 || byAvatar.userId != addedBy)) {
@@ -178,7 +179,7 @@ public class MusicTrackCell extends FrameLayout {
         } else {
             subtitleView.setCompoundDrawables(null, null, null, null);
         }
-        MusicArt.setTrackCover(cover, track, messageObject, 44, 12);
+        MusicArt.setTrackCover(cover, track, messageObject, playlist, 44, 12);
         needDivider = divider;
         updateRightPadding();
         setWillNotDraw(!divider && !highlighted && !current);

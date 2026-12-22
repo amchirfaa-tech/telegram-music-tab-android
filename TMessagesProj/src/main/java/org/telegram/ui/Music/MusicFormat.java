@@ -81,6 +81,19 @@ final class MusicFormat {
         return LocaleController.formatString(R.string.MusicTabAddedBy, artist, name(addedBy));
     }
 
+    /** "12 songs, 41 min, 4 members". */
+    static CharSequence playlistLine(MusicLibrary library, MusicLibrary.Playlist p) {
+        final List<MusicLibrary.Track> tracks = library.playlistTracks(p);
+        final StringBuilder sb = new StringBuilder(LocaleController.formatPluralString("MusicTabSongsCount", tracks.size()));
+        if (!tracks.isEmpty()) {
+            sb.append(", ").append(MusicLibrary.formatTotal(library.totalDuration(tracks)));
+        }
+        if (p.isShared()) {
+            sb.append(", ").append(LocaleController.formatPluralString("MusicTabMembersCount", p.memberIds.size()));
+        }
+        return sb;
+    }
+
     static String time(double seconds) {
         if (Double.isNaN(seconds) || seconds < 0) {
             seconds = 0;

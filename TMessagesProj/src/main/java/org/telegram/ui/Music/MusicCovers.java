@@ -18,6 +18,7 @@ import org.telegram.messenger.FileLoader;
 import org.telegram.messenger.ImageLoader;
 import org.telegram.messenger.ImageLocation;
 import org.telegram.messenger.MessageObject;
+import org.telegram.messenger.UserConfig;
 import org.telegram.messenger.Utilities;
 import org.telegram.messenger.music.MusicLibrary;
 import org.telegram.tgnet.TLRPC;
@@ -27,8 +28,9 @@ import java.io.File;
 import java.util.HashSet;
 
 /**
- * Finds songs' pictures for rows and cards: the artwork that came with the song, the one inside its file, or a drawn
- * cover of its own. A channel's logo stamped on all its songs is no artwork: see {@link MusicLibrary#hasStamp}.
+ * Finds songs' pictures for rows and cards: the artwork that came with the song, the one inside its file, the picture of
+ * the playlist it is shown in, or a drawn cover of its own. A channel's logo stamped on all its songs is no artwork: see
+ * {@link MusicLibrary#hasStamp}.
  */
 final class MusicCovers {
 
@@ -61,12 +63,13 @@ final class MusicCovers {
     private MusicCovers() {
     }
 
-    static void show(BackupImageView view, MusicLibrary.Track track, MessageObject messageObject, int sizeDp) {
+    static void show(BackupImageView view, MusicLibrary.Track track, MessageObject messageObject, MusicLibrary.Playlist playlist, int sizeDp, int radiusDp) {
         final String key = track == null ? null : track.key;
         // Rows are reused: a picture that arrives late must find the song it belongs to still there.
         view.setTag(key);
-        if (messageObject != null && MusicLibrary.getInstance(messageObject.currentAccount).hasStamp(messageObject)) {
-            view.setImageBitmap(drawn(track, dp(sizeDp)));
+        final int account = messageObject == null ? UserConfig.selectedAccount : messageObject.currentAccount;
+        if (messageObject != null && MusicLibrary.getInstance(account).hasStamp(messageObject)) {
+            showInstead(view, account, track, playlist, sizeDp, radiusDp);
             return;
         }
         final Bitmap own = messageObject != null && messageObject.audioCover != null ? messageObject.audioCover : key == null ? null : embedded.get(key);
@@ -82,9 +85,19 @@ final class MusicCovers {
             view.setImage(ImageLocation.getForDocument(thumb, document), sizeDp + "_" + sizeDp, until, messageObject);
             return;
         }
-        view.setImageBitmap(drawn(track, dp(sizeDp)));
+        showInstead(view, account, track, playlist, sizeDp, radiusDp);
         if (key != null && track.path == null && messageObject != null) {
             lookIntoFile(view, key, messageObject);
+        }
+    }
+
+    /** What a song without artwork shows: its playlist's profile picture, or a cover drawn for the song. */
+    private static void showInstead(BackupImageView view, int account, MusicLibrary.Track track, MusicLibrary.Playlist playlist, int sizeDp, int radiusDp) {
+        final MusicPhoto photo = MusicPhoto.of(account, playlist);
+        if (photo != null) {
+            photo.show(view, sizeDp, radiusDp);
+        } else {
+            view.setImageBitmap(drawn(track, dp(sizeDp)));
         }
     }
 

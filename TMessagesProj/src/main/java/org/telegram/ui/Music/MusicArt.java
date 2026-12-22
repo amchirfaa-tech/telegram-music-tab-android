@@ -35,8 +35,9 @@ import org.telegram.ui.Components.AvatarDrawable;
 import org.telegram.ui.Components.BackupImageView;
 
 /**
- * Covers for songs, playlists and artists. A song's own artwork is used whenever it has one; see {@link MusicCovers} for
- * where that is found and {@link MusicCoverPainter} for the pictures drawn for the rest.
+ * Covers for songs, playlists and artists. A song's own artwork is used whenever it has one, and in a playlist the
+ * playlist's profile picture for the rest: see {@link MusicCovers} for where artwork is found, {@link MusicPhoto} for
+ * playlists' pictures and {@link MusicCoverPainter} for what is drawn where there is neither.
  */
 public final class MusicArt {
 
@@ -184,10 +185,26 @@ public final class MusicArt {
         return new CoverDrawable(hues[0], hues[1], initials(name), 0, true);
     }
 
-    /** Shows a song's artwork when it has one, otherwise a drawn cover of its own. */
-    public static void setTrackCover(BackupImageView view, MusicLibrary.Track track, MessageObject messageObject, int sizeDp, int radiusDp) {
+    /** Shows a playlist: its profile picture, or else the cover made of its emoji and colours. */
+    static void setPlaylistCover(BackupImageView view, int account, MusicLibrary.Playlist playlist, int sizeDp, int radiusDp) {
         view.setRoundRadius(dp(radiusDp));
-        MusicCovers.show(view, track, messageObject, sizeDp);
+        final MusicPhoto photo = MusicPhoto.of(account, playlist);
+        if (photo != null) {
+            photo.show(view, sizeDp, radiusDp);
+        } else {
+            view.setImageDrawable(playlistCover(playlist, dp(radiusDp)));
+        }
+    }
+
+    /**
+     * Shows a song's artwork when it has one. Otherwise the picture of the playlist it is shown in, or a drawn cover of
+     * its own.
+     *
+     * @param playlist  null outside of a playlist
+     */
+    static void setTrackCover(BackupImageView view, MusicLibrary.Track track, MessageObject messageObject, MusicLibrary.Playlist playlist, int sizeDp, int radiusDp) {
+        view.setRoundRadius(dp(radiusDp));
+        MusicCovers.show(view, track, messageObject, playlist, sizeDp, radiusDp);
     }
 
     /**

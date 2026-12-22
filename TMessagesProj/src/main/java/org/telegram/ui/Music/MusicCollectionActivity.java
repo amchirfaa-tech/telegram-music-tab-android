@@ -168,7 +168,7 @@ public class MusicCollectionActivity extends BaseFragment implements MusicLibrar
             if (index < 0 || index >= tracks.size()) {
                 return false;
             }
-            MusicNewPlaylist.pickPlaylist(this, Collections.singletonList(tracks.get(index)));
+            MusicPlaylistPicker.show(this, Collections.singletonList(tracks.get(index)));
             return true;
         });
         contentView.addView(listView, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.MATCH_PARENT));
@@ -249,7 +249,7 @@ public class MusicCollectionActivity extends BaseFragment implements MusicLibrar
             final String sub = artistName != null
                 ? (TextUtils.isEmpty(track.album) ? MusicFormat.time(track.duration) : track.album)
                 : MusicFormat.time(track.duration);
-            cell.set(track, library.getMessageObject(track), sub, 0, position < tracks.size());
+            cell.set(track, library.getMessageObject(track), null, sub, 0, position < tracks.size());
             cell.setCurrent(track == player.currentTrack(), player.isPlaying());
         }
     }
@@ -315,7 +315,7 @@ public class MusicCollectionActivity extends BaseFragment implements MusicLibrar
                 cover.setRoundRadius(dp(20));
                 final List<MusicLibrary.Track> list = tracks;
                 if (!list.isEmpty()) {
-                    MusicArt.setTrackCover(cover, list.get(0), library.getMessageObject(list.get(0)), 132, 20);
+                    MusicArt.setTrackCover(cover, list.get(0), library.getMessageObject(list.get(0)), null, 132, 20);
                 }
             }
             titleView.setText(title);

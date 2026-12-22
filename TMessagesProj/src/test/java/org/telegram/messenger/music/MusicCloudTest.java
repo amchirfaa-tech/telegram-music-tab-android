@@ -158,15 +158,35 @@ public class MusicCloudTest {
     }
 
     @Test
+    public void aNewNameKeepsTheGroupsWayOfNaming() {
+        assertEquals("🚗 Long drive", MusicCloud.groupName("🎵 Road trip", "Long drive", "🚗", false));
+        assertEquals("a group the user picked, without an emoji in its name", "Long drive", MusicCloud.groupName("Road trip", "Long drive", "🚗", false));
+        assertEquals("the emoji changed and has no other place", "🚗 Road trip", MusicCloud.groupName("Road trip", "Road trip", "🚗", true));
+        assertEquals("nothing changed", "🎵 Road trip", MusicCloud.groupName("🎵 Road trip", "Road trip", "🎵", false));
+        // What a phone writes, every phone reads back the same.
+        final String[] parts = MusicLibrary.splitTitle(MusicCloud.groupName("🎵 Road trip", "Long drive", "🚗", false));
+        assertArrayEquals(new String[]{"🚗", "Long drive"}, parts);
+    }
+
+    @Test
+    public void triesAPhotoAgainUnlessItWasRefused() {
+        assertTrue("PHOTO_INVALID_DIMENSIONS", MusicCloud.isRefusal(400));
+        assertTrue("CHAT_ADMIN_REQUIRED", MusicCloud.isRefusal(403));
+        assertFalse("FLOOD_WAIT", MusicCloud.isRefusal(420));
+        assertFalse("trouble on Telegram's side", MusicCloud.isRefusal(500));
+        assertFalse("no connection", MusicCloud.isRefusal(-1000));
+    }
+
+    @Test
     public void readsArtistAndTitleFromChannelCaptions() {
         final MusicLibrary.Track track = new MusicLibrary.Track();
-        track.title = "SHUKRI JAMAL";
-        track.performer = "Join @New_Afaan_oromo_music Telegram channel for more musics";
-        final String caption = "👤 Artist: SHUKRI JAMAL\n🎧 Title: BAAZUQAA\n💾 Size: 4.8MB\n@New_Afaan_oromo_music ⬅️ JOIN & SHARE";
+        track.title = "MIDNIGHT ATLAS";
+        track.performer = "Join @Example_music_channel Telegram channel for more musics";
+        final String caption = "👤 Artist: MIDNIGHT ATLAS\n🎧 Title: LOW TIDE\n💾 Size: 4.8MB\n@Example_music_channel ⬅️ JOIN & SHARE";
         assertTrue(MusicLibrary.applyCaptionTags(track, caption));
-        assertEquals("SHUKRI JAMAL", track.performer);
-        assertEquals("BAAZUQAA", track.title);
-        assertEquals("SHUKRI JAMAL", track.artistName());
+        assertEquals("MIDNIGHT ATLAS", track.performer);
+        assertEquals("LOW TIDE", track.title);
+        assertEquals("MIDNIGHT ATLAS", track.artistName());
 
         // Real tags win over the caption, and a caption without an artist changes nothing.
         final MusicLibrary.Track tagged = new MusicLibrary.Track();
@@ -182,15 +202,15 @@ public class MusicCloudTest {
 
     @Test
     public void cleansChannelAdsFromArtists() {
-        assertNull(MusicLibrary.cleanArtist("Join @New_Afaan_oromo_music Telegram channel"));
+        assertNull(MusicLibrary.cleanArtist("Join @Example_music_channel Telegram channel"));
         assertNull(MusicLibrary.cleanArtist("t.me/somechannel"));
         assertNull(MusicLibrary.cleanArtist("  "));
         assertNull(MusicLibrary.cleanArtist(null));
         // Android's placeholder for a file without an artist is no artist.
         assertNull(MusicLibrary.cleanArtist("<unknown>"));
         assertNull(MusicLibrary.cleanArtist("Unknown"));
-        assertEquals("Maal Mallisa", MusicLibrary.cleanArtist("Maal Mallisa @B2mvcd"));
+        assertEquals("Glass Harbor", MusicLibrary.cleanArtist("Glass Harbor @abc123"));
         assertEquals("Nova Lane", MusicLibrary.cleanArtist("Nova Lane"));
-        assertEquals("Ali Birra", MusicLibrary.cleanArtist(" Ali Birra "));
+        assertEquals("Velvet Static", MusicLibrary.cleanArtist(" Velvet Static "));
     }
 }

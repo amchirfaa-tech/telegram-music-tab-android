@@ -7,6 +7,7 @@ package org.telegram.messenger.music;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
 import org.junit.Test;
@@ -16,7 +17,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 
-/** The order of a playlist's songs: moved on this phone, and while a playlist is being shared to a group. */
+/** A playlist's songs in their order, on this phone and while it is being shared to a group, and its picture and name. */
 public class MusicLibraryTest {
 
     private static MusicLibrary.Item item(String name, String rank, int messageId) {
@@ -65,10 +66,10 @@ public class MusicLibraryTest {
 
     @Test
     public void aLogoOnSongsBySeveralArtistsIsNoCover() {
-        assertTrue(isStamp(song("Ab Prince", "One", null, 7), song("Keol Negasa", "Two", null, 7), song("Shukri Jamal", "Three", null, 7)));
+        assertTrue(isStamp(song("Alicia", "One", null, 7), song("Kairo", "Two", null, 7), song("Nova Lane", "Three", null, 7)));
         // Too few to tell.
-        assertFalse(isStamp(song("Ab Prince", "One", null, 7), song("Keol Negasa", "Two", null, 7), song("Shukri Jamal", "Three", null, 8)));
-        assertFalse(isStamp(song("Ab Prince", "One", null, 7), song("Ab Prince", "Two", null, 7), song("ab prince ", "Three", null, 7)));
+        assertFalse(isStamp(song("Alicia", "One", null, 7), song("Kairo", "Two", null, 7), song("Nova Lane", "Three", null, 8)));
+        assertFalse(isStamp(song("Alicia", "One", null, 7), song("Alicia", "Two", null, 7), song("alicia ", "Three", null, 7)));
         // No picture at all is nobody's stamp.
         assertTrue(MusicLibrary.findStamps(Arrays.asList(song("A", "1", null, 0), song("B", "2", null, 0), song("C", "3", null, 0))).isEmpty());
         // An ad in the artist's place, on every song: the picture is the channel's too.
@@ -199,6 +200,48 @@ public class MusicLibraryTest {
         assertTrue("a song waits to be posted", p.isUnfinished());
         find(p, "b").refused = true;
         assertFalse("a refused song waits for the user", p.isUnfinished());
+        p.photo = "ph_1.jpg";
+        p.photoPending = true;
+        assertTrue("the group is still to get the playlist's picture", p.isUnfinished());
+    }
+
+    @Test
+    public void aSharedPlaylistShowsItsGroupsPhoto() {
+        assertEquals(MusicLibrary.PICTURE_COVER, MusicLibrary.pictureKind(false, false, false, false));
+        assertEquals(MusicLibrary.PICTURE_OWN, MusicLibrary.pictureKind(false, true, false, false));
+        assertEquals(MusicLibrary.PICTURE_GROUP, MusicLibrary.pictureKind(true, false, false, true));
+        assertEquals("the photo was taken away in the group", MusicLibrary.PICTURE_COVER, MusicLibrary.pictureKind(true, false, false, false));
+        assertEquals("its own picture is on its way to the group", MusicLibrary.PICTURE_OWN, MusicLibrary.pictureKind(true, true, true, false));
+        assertEquals("a picture left from before counts for nothing", MusicLibrary.PICTURE_GROUP, MusicLibrary.pictureKind(true, true, false, true));
+    }
+
+    @Test
+    public void onlyPicturesNoPlaylistHasAreDeleted() {
+        final MusicLibrary.Playlist sunset = playlist("a");
+        sunset.photo = "ph_1.jpg";
+        final MusicLibrary.Playlist lost = playlist("a");
+        lost.photo = "ph_2.jpg";
+        lost.photoPending = true;
+        final MusicLibrary.Playlist plain = playlist("a");
+        final List<MusicLibrary.Playlist> all = Arrays.asList(sunset, lost, plain);
+        assertEquals(Collections.singletonList("ph_3.jpg"), MusicLibrary.matchPhotos(all, new String[]{"ph_1.jpg", "ph_3.jpg"}));
+        assertEquals("ph_1.jpg", sunset.photo);
+        assertNull("its file is gone", lost.photo);
+        assertFalse(lost.photoPending);
+        assertNull(plain.photo);
+        // No folder: there never was a picture, or they are all gone.
+        assertTrue(MusicLibrary.matchPhotos(all, null).isEmpty());
+        assertNull(sunset.photo);
+    }
+
+    @Test
+    public void theEmojiInTheGroupsNameCounts() {
+        assertEquals("the name's, which every admin can change", "🚗", MusicLibrary.sharedEmoji("🚗 Road trip", "🎉", "🎵"));
+        assertEquals("the card's, for a name without one", "🎉", MusicLibrary.sharedEmoji("Road trip", "🎉", "🎵"));
+        assertEquals("no card was read yet", "🎵", MusicLibrary.sharedEmoji("Road trip", null, "🎵"));
+        assertEquals("🎵", MusicLibrary.sharedEmoji("Road trip", "", "🎵"));
+        assertEquals("🎵", MusicLibrary.sharedEmoji(null, null, "🎵"));
+        assertEquals("a number is no emoji", "🎵", MusicLibrary.sharedEmoji("90s hits", null, "🎵"));
     }
 
     @Test

@@ -77,8 +77,7 @@ public class MusicRowCell extends FrameLayout {
     }
 
     public void setPlaylist(MusicLibrary.Playlist p, CharSequence sub, boolean divider) {
-        image.setRoundRadius(dp(12));
-        image.setImageDrawable(MusicArt.playlistCover(p, dp(12)));
+        MusicArt.setPlaylistCover(image, UserConfig.selectedAccount, p, 48, 12);
         set(p.title, sub, Theme.key_windowBackgroundWhiteBlackText, MusicLibrary.getInstance(UserConfig.selectedAccount).liveListeners(p), divider);
     }
 

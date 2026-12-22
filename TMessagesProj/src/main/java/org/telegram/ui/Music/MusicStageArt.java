@@ -13,6 +13,7 @@ import android.animation.ValueAnimator;
 import android.annotation.SuppressLint;
 import android.content.Context;
 import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
 import android.graphics.BitmapShader;
 import android.graphics.Canvas;
 import android.graphics.Color;
@@ -46,8 +47,9 @@ import java.util.HashMap;
 
 /**
  * The player's wallpaper: the playing song's cover across the whole width, from the top edge of the screen down to the
- * song's name, where it melts into a dark shade of its own colours that the controls stand on. While nothing plays it is
- * the playlist's own cover. It follows Telegram's profile photo opened wide: a picture first, words on top of it.
+ * song's name, where it melts into a dark shade of its own colours that the controls stand on. For a song without a
+ * cover, and while nothing plays, it is the playlist's profile picture. It follows Telegram's profile photo opened wide:
+ * a picture first, words on top of it.
  * <p>
  * White text stays readable on any cover: how dark the picture gets behind the header is worked out from the picture
  * itself, so a dark cover keeps its colours and a white one is toned down just enough.
@@ -66,8 +68,10 @@ final class MusicStageArt extends View implements NotificationCenter.Notificatio
     /** Pictures smaller than this would be a blur across the screen: they are shown sharp in the middle, on a soft copy. */
     private static final int MIN_SIDE = 200;
     private static final int FADE_MS = 380;
-    /** How long to wait for a thumbnail before a drawn cover takes its place. */
+    /** How long to wait for a thumbnail before something else takes its place. */
     private static final int WAIT_MS = 600;
+    /** How long the picture before stays while the playlist's one is loaded, before its blurred preview comes up. */
+    private static final int PREVIEW_WAIT_MS = 250;
     /** How far under the words the picture is gone, and how far under the buttons the header's shade is, in dp. */
     private static final int MELT = 36;
     private static final int TOP_FADE = 84;
@@ -76,7 +80,7 @@ final class MusicStageArt extends View implements NotificationCenter.Notificatio
     /** How far under the buttons the picture gets sharp, in dp. Behind the header it is soft. */
     private static final int SOFT = 28;
 
-    private static final LruCache<String, Picture> pictures = new LruCache<>(3);
+    private static final LruCache<String, Picture> pictures = new LruCache<>(4);
 
     /** A cover made ready for the stage. */
     static final class Picture {
@@ -136,12 +140,19 @@ final class MusicStageArt extends View implements NotificationCenter.Notificatio
 
     private final int currentAccount;
     private final ImageReceiver thumbImage = new ImageReceiver(this);
-    private final Runnable drawInstead = this::drawCover;
+    private final ImageReceiver photoImage = new ImageReceiver(this);
+    private final Runnable showInstead = this::showInstead;
+    private final Runnable showPreview = this::showPreview;
     private String wanted;
     private MusicLibrary.Track song;
     private MessageObject message;
-    /** The song's picture is only its channel's logo: it gets a drawn cover. */
+    /** The song's picture is only its channel's logo: that is no cover. */
     private boolean stamped;
+    /** The playlist's profile picture, if it has one; and the one {@link #photoImage} loads. */
+    private MusicPhoto photo;
+    private MusicPhoto loading;
+    /** The song has no cover, or none yet: something else is shown in its place. */
+    private boolean instead;
     private Picture previous;
     private Picture current;
     private float fade = 1f;
@@ -182,6 +193,7 @@ final class MusicStageArt extends View implements NotificationCenter.Notificatio
         emojiPaint.setTextAlign(Paint.Align.CENTER);
         setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
         thumbImage.setDelegate((receiver, set, thumb, memCache) -> onThumb(receiver, set && !thumb));
+        photoImage.setDelegate((receiver, set, thumb, memCache) -> onPhoto(receiver, set && !thumb));
     }
 
     /** Told when a file turned out to have artwork, which rows can show too. */
@@ -191,47 +203,71 @@ final class MusicStageArt extends View implements NotificationCenter.Notificatio
 
     // ------------------------------------------------------------------ which picture
 
-    /** Shows a song's cover: the best at hand now, and better ones as they arrive. */
-    void showSong(MusicLibrary.Track track, MessageObject messageObject) {
+    /** Shows a song's cover: the best at hand now, and better ones as they arrive. One without gets the playlist's picture. */
+    void showSong(MusicLibrary.Track track, MessageObject messageObject, MusicPhoto playlistPhoto) {
+        final boolean newPhoto = !MusicPhoto.same(photo, playlistPhoto);
         message = messageObject;
         song = track;
+        photo = playlistPhoto;
         if (track.key.equals(wanted)) {
+            if (newPhoto && instead) {
+                showInstead();
+            }
             return;
         }
         want(track.key);
         stamped = MusicLibrary.getInstance(currentAccount).hasStamp(messageObject);
         final Picture ready = pictures.get(track.key);
-        if (ready != null && (!stamped || ready.quality == DRAWN)) {
+        if (ready != null && (ready.quality == DRAWN ? photo == null : !stamped)) {
+            instead = ready.quality == DRAWN;
             show(ready);
         } else if (stamped) {
-            drawCover();
+            showInstead();
         }
         if (!stamped && (ready == null || ready.quality < FILE)) {
             lookIntoFile();
         }
     }
 
-    void showPlaylist(int hue1, int hue2, String emoji) {
-        final String key = "playlist:" + hue1 + ":" + hue2 + ":" + emoji;
+    /** Nothing plays: the playlist's profile picture, or else its colours with its emoji on them. */
+    void showPlaylist(MusicLibrary.Playlist playlist, MusicPhoto playlistPhoto) {
         song = null;
         message = null;
+        photo = playlistPhoto;
+        final String key = photo != null ? photo.key : coverKey(playlist);
         if (key.equals(wanted)) {
             return;
         }
         want(key);
+        if (photo != null) {
+            showPhoto();
+        } else {
+            show(cover(playlist));
+        }
+    }
+
+    private static String coverKey(MusicLibrary.Playlist playlist) {
+        return "playlist:" + playlist.hue1 + ":" + playlist.hue2 + ":" + playlist.emoji;
+    }
+
+    private static Picture cover(MusicLibrary.Playlist playlist) {
+        final String key = coverKey(playlist);
         Picture picture = pictures.get(key);
         if (picture == null) {
             // Soft colours need few pixels, so it is there at once.
-            picture = Picture.of(key, FILE, MusicCoverPainter.paintPlaylist(hue1, hue2, 256), emoji);
+            picture = Picture.of(key, FILE, MusicCoverPainter.paintPlaylist(playlist.hue1, playlist.hue2, 256), playlist.emoji);
             pictures.put(key, picture);
         }
-        show(picture);
+        return picture;
     }
 
     private void want(String key) {
         wanted = key;
+        instead = false;
         thumbImage.clearImage();
-        AndroidUtilities.cancelRunOnUIThread(drawInstead);
+        photoImage.clearImage();
+        AndroidUtilities.cancelRunOnUIThread(showInstead);
+        AndroidUtilities.cancelRunOnUIThread(showPreview);
     }
 
     private boolean shows(String key) {
@@ -273,14 +309,14 @@ final class MusicStageArt extends View implements NotificationCenter.Notificatio
         final TLRPC.Document document = message == null ? null : message.getDocument();
         final TLRPC.PhotoSize thumb = MusicCovers.thumb(document, MAX_SIDE);
         if (thumb == null) {
-            drawCover();
+            showInstead();
             return;
         }
         final Bitmap preview = shows(wanted) ? null : MusicCovers.preview(document);
         if (preview != null) {
             onPicture(Picture.of(wanted, PREVIEW, preview, null));
         } else {
-            AndroidUtilities.runOnUIThread(drawInstead, WAIT_MS);
+            AndroidUtilities.runOnUIThread(showInstead, WAIT_MS);
         }
         thumbImage.setImage(ImageLocation.getForDocument(thumb, document), null, null, null, message, 0);
     }
@@ -296,6 +332,83 @@ final class MusicStageArt extends View implements NotificationCenter.Notificatio
         if (copy != null) {
             Utilities.globalQueue.postRunnable(() -> {
                 final Picture picture = Picture.of(key, THUMB, copy, null);
+                AndroidUtilities.runOnUIThread(() -> onPicture(picture));
+            });
+        }
+    }
+
+    /** What stands in for a song's cover: the playlist's profile picture, or a cover drawn for the song. */
+    private void showInstead() {
+        AndroidUtilities.cancelRunOnUIThread(showInstead);
+        if (song == null || shows(song.key) && current.quality > DRAWN) {
+            return;
+        }
+        instead = true;
+        if (photo != null) {
+            showPhoto();
+        } else {
+            drawCover();
+        }
+    }
+
+    /** The playlist's profile picture: from memory, from its file, or from Telegram. */
+    private void showPhoto() {
+        final MusicPhoto p = photo;
+        final Picture ready = pictures.get(p.key);
+        if (ready != null) {
+            show(ready);
+            if (ready.quality == FILE) {
+                return;
+            }
+        }
+        if (p.file != null) {
+            Utilities.globalQueue.postRunnable(() -> {
+                Picture made = null;
+                try {
+                    final Bitmap bitmap = BitmapFactory.decodeFile(p.file.getPath());
+                    made = bitmap == null ? null : Picture.of(p.key, FILE, bitmap, null);
+                } catch (Throwable e) {
+                    FileLog.e(e);
+                }
+                final Picture picture = made;
+                AndroidUtilities.runOnUIThread(() -> {
+                    if (picture != null) {
+                        onPicture(picture);
+                    } else if (MusicPhoto.same(photo, p) && !shows(p.key)) {
+                        show(cover(p.playlist));
+                    }
+                });
+            });
+            return;
+        }
+        if (ready == null) {
+            if (current == null) {
+                showPreview();
+            } else {
+                AndroidUtilities.runOnUIThread(showPreview, PREVIEW_WAIT_MS);
+            }
+        }
+        loading = p;
+        photoImage.setImage(p.big, null, null, null, p.chat, 0);
+    }
+
+    private void showPreview() {
+        if (photo != null && photo.preview != null) {
+            onPicture(Picture.of(photo.key, PREVIEW, photo.preview, null));
+        }
+    }
+
+    private void onPhoto(ImageReceiver receiver, boolean loaded) {
+        final Bitmap bitmap = loaded ? receiver.getBitmap() : null;
+        if (bitmap == null || bitmap.isRecycled()) {
+            return;
+        }
+        final String key = loading.key;
+        // The app may recycle its own copy.
+        final Bitmap copy = bitmap.copy(Bitmap.Config.ARGB_8888, false);
+        if (copy != null) {
+            Utilities.globalQueue.postRunnable(() -> {
+                final Picture picture = Picture.of(key, FILE, copy, null);
                 AndroidUtilities.runOnUIThread(() -> onPicture(picture));
             });
         }
@@ -318,9 +431,16 @@ final class MusicStageArt extends View implements NotificationCenter.Notificatio
         if (before == null || before.quality < picture.quality) {
             pictures.put(picture.key, picture);
         }
-        if (picture.key.equals(wanted) && (!shows(wanted) || current.quality < picture.quality)) {
-            AndroidUtilities.cancelRunOnUIThread(drawInstead);
-            show(picture);
+        if (picture.key.equals(wanted)) {
+            if (picture.quality == DRAWN ? photo == null && !shows(wanted) : !shows(wanted) || current.quality < picture.quality) {
+                AndroidUtilities.cancelRunOnUIThread(showInstead);
+                show(picture);
+            }
+        } else if (instead && photo != null && picture.key.equals(photo.key)) {
+            // The playlist's picture, unless the song's own cover came first.
+            if (shows(wanted) ? current.quality == DRAWN : !shows(photo.key) || current.quality < picture.quality) {
+                show(picture);
+            }
         }
     }
 
@@ -367,6 +487,7 @@ final class MusicStageArt extends View implements NotificationCenter.Notificatio
     protected void onAttachedToWindow() {
         super.onAttachedToWindow();
         thumbImage.onAttachedToWindow();
+        photoImage.onAttachedToWindow();
         NotificationCenter.getInstance(currentAccount).addObserver(this, NotificationCenter.fileLoaded);
     }
 
@@ -374,8 +495,10 @@ final class MusicStageArt extends View implements NotificationCenter.Notificatio
     protected void onDetachedFromWindow() {
         super.onDetachedFromWindow();
         thumbImage.onDetachedFromWindow();
+        photoImage.onDetachedFromWindow();
         NotificationCenter.getInstance(currentAccount).removeObserver(this, NotificationCenter.fileLoaded);
-        AndroidUtilities.cancelRunOnUIThread(drawInstead);
+        AndroidUtilities.cancelRunOnUIThread(showInstead);
+        AndroidUtilities.cancelRunOnUIThread(showPreview);
     }
 
     @Override

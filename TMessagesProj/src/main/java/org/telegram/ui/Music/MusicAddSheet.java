@@ -20,8 +20,8 @@ import org.telegram.ui.DialogsActivity;
 import java.util.ArrayList;
 
 /**
- * Add music: from chats and channels, songs friends shared, Saved Messages or files on the phone; inside a playlist also
- * from Music itself. Every source ends in the same library, and songs already there are skipped.
+ * Add music: from chats and channels, Saved Messages or files on the phone; inside a playlist also from Music itself.
+ * Every source ends in the same library, and songs already there are skipped.
  */
 final class MusicAddSheet {
 
@@ -45,11 +45,6 @@ final class MusicAddSheet {
         items.add(getString(R.string.MusicTabFromChats));
         icons.add(R.drawable.msg_channel);
         actions.add(() -> openChatPicker(fragment, playlistId));
-
-        // Everything friends sent in private chats in one list, without opening each chat.
-        items.add(getString(R.string.MusicTabFromFriends));
-        icons.add(R.drawable.msg_contacts);
-        actions.add(() -> fragment.presentFragment(MusicPickSongsActivity.forFriends(playlistId)));
 
         items.add(getString(R.string.SavedMessages));
         icons.add(R.drawable.msg_saved);

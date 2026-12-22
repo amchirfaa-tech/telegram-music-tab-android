@@ -538,10 +538,10 @@ index dca0160..36e0aff 100644
      };
 diff --git a/TMessagesProj/src/main/java/org/telegram/messenger/music/MusicCloud.java b/TMessagesProj/src/main/java/org/telegram/messenger/music/MusicCloud.java
 new file mode 100644
-index 0000000..b5e0345
+index 0000000..5039432
 --- /dev/null
 +++ b/TMessagesProj/src/main/java/org/telegram/messenger/music/MusicCloud.java
-@@ -0,0 +1,2001 @@
+@@ -0,0 +1,2173 @@
 +/*
 + * Music tab concept for Telegram for Android.
 + * It is licensed under GNU GPL v. 2 or later, like the rest of the app.
@@ -557,6 +557,7 @@ index 0000000..b5e0345
 +import org.telegram.messenger.AndroidUtilities;
 +import org.telegram.messenger.BuildVars;
 +import org.telegram.messenger.ChatObject;
++import org.telegram.messenger.FileLoader;
 +import org.telegram.messenger.FileLog;
 +import org.telegram.messenger.LocaleController;
 +import org.telegram.messenger.MessageObject;
@@ -584,12 +585,13 @@ index 0000000..b5e0345
 +/**
 + * Shared playlists on today's Telegram, with no new server API.
 + * <p>
-+ * A shared playlist lives in a group chat. The playlist's members are the group's members, and its songs are the
-+ * group's music: every song posted to the group is in the playlist, so a member can add one from any Telegram app by
++ * A shared playlist lives in a group chat. The playlist's name, picture and members are the group's, and its songs are
++ * the group's music: every song posted to the group is in the playlist, so a member can add one from any Telegram app by
 + * forwarding it there. A group has no field for the rest, so the Music tab keeps three kinds of small control
 + * messages in it, sent once and then edited in place:
 + * <ul>
-+ * <li>the card, pinned: it marks the group as a playlist and holds its emoji and colours;</li>
++ * <li>the card, pinned: it marks the group as a playlist and holds its colours, and its emoji for a group whose name has
++ * none;</li>
 + * <li>the order: each member who reorders keeps one message with the whole order, and the newest one wins;</li>
 + * <li>Listening Together: the host keeps one message with the session clock (song, position, playing, time), and
 + * listeners react to it with {@link #PRESENCE} to show they are in.</li>
@@ -824,6 +826,9 @@ index 0000000..b5e0345
 +        final HashMap<Long, Control> lives = new HashMap<>();
 +        Control card;
 +        boolean sendingCard;
++        boolean sendingPhoto;
++        /** The group's photo as the screens were last told, 0 for none. */
++        long photoId;
 +        long lastRefresh;
 +        boolean refreshing;
 +        /** Something changed while the group was being read: it is read once more. */
@@ -967,11 +972,18 @@ index 0000000..b5e0345
 +        }
 +    }
 +
-+    /** Names and photos of the shared playlists' people, from the phone's storage: Telegram keeps only those of open chats in memory. */
++    /**
++     * The shared playlists' groups, whose photos are their pictures, and the names and photos of the people in them, from
++     * the phone's storage: Telegram keeps only those of open chats in memory.
++     */
 +    private void loadPeople() {
 +        final HashSet<Long> unknown = new HashSet<>();
++        final ArrayList<Long> groups = new ArrayList<>();
 +        for (MusicLibrary.Playlist p : library.getPlaylists()) {
 +            if (p.isShared()) {
++                if (getChat(p) == null) {
++                    groups.add(p.chatId);
++                }
 +                unknown.addAll(p.memberIds);
 +                for (MusicLibrary.Item item : p.items) {
 +                    unknown.add(item.addedBy);
@@ -984,14 +996,16 @@ index 0000000..b5e0345
 +                ids.add(id);
 +            }
 +        }
-+        if (ids.isEmpty()) {
++        if (ids.isEmpty() && groups.isEmpty()) {
 +            return;
 +        }
 +        final MessagesStorage storage = MessagesStorage.getInstance(currentAccount);
 +        storage.getStorageQueue().postRunnable(() -> {
-+            final ArrayList<TLRPC.User> users = storage.getUsers(ids);
++            final ArrayList<TLRPC.User> users = ids.isEmpty() ? new ArrayList<>() : storage.getUsers(ids);
++            final ArrayList<TLRPC.Chat> chats = groups.isEmpty() ? new ArrayList<>() : storage.getChats(groups);
 +            AndroidUtilities.runOnUIThread(() -> {
 +                mc().putUsers(users, true);
++                mc().putChats(chats, true);
 +                for (MusicLibrary.Playlist p : new ArrayList<>(library.getPlaylists())) {
 +                    if (p.isShared()) {
 +                        notifySession(p);
@@ -1171,6 +1185,7 @@ index 0000000..b5e0345
 +            allowMembersToInvite(chat);
 +            sendCard(p, sent -> {
 +                // Without a card (no connection just then) it is sent again when the group is read next.
++                sendPhoto(p);
 +                postWaiting(p);
 +                done.run(null);
 +            });
@@ -1187,6 +1202,7 @@ index 0000000..b5e0345
 +        library.makeShared(p, chatId);
 +        sendCard(p, sent -> {
 +            if (sent) {
++                sendPhoto(p);
 +                postWaiting(p);
 +                done.run(null);
 +            } else {
@@ -1364,21 +1380,169 @@ index 0000000..b5e0345
 +        mc().deleteMessages(ids, null, null, -p.chatId, 0, true, 0);
 +    }
 +
-+    public boolean canRename(MusicLibrary.Playlist p) {
++    // ------------------------------------------------------------------ name and picture
++
++    /** Whether this user may change a playlist's name and picture. A shared one's are its group's, with the group's rules. */
++    public boolean canEdit(MusicLibrary.Playlist p) {
++        if (p == null || !p.isShared()) {
++            return p != null;
++        }
 +        final TLRPC.Chat chat = getChat(p);
 +        return chat != null && ChatObject.canChangeChatInfo(chat);
 +    }
 +
-+    public void rename(MusicLibrary.Playlist p, String title) {
-+        if (!canRename(p)) {
++    /** Whether this user may change a playlist's colours. A shared one's are on its card, which only its author can edit. */
++    public boolean canColor(MusicLibrary.Playlist p) {
++        if (p == null || !p.isShared()) {
++            return p != null;
++        }
++        final Control card = runtime(p.chatId).card;
++        return card != null && card.messageId != 0 && card.fromId == me();
++    }
++
++    /** Gives a playlist a new name, emoji and colours. For a shared one the group is renamed. */
++    public void edit(MusicLibrary.Playlist p, String title, String emoji, int hue1, int hue2) {
++        if (!canEdit(p) || TextUtils.isEmpty(title)) {
 +            return;
 +        }
-+        final String name = (TextUtils.isEmpty(p.emoji) ? "🎵" : p.emoji) + " " + title.trim();
-+        mc().changeChatTitle(p.chatId, name);
-+        // The pinned card says the name too. Only its author can change it.
-+        final Control card = runtime(p.chatId).card;
-+        if (card != null && card.messageId != 0 && card.fromId == me()) {
-+            editControl(p.chatId, card.messageId, cardText(name), 0, name.length(), cardQuery(p), bold(name.length()), null);
++        if (!p.isShared()) {
++            library.editPlaylist(p, title, emoji, hue1, hue2);
++            return;
++        }
++        final TLRPC.Chat chat = getChat(p);
++        final boolean ownCard = canColor(p);
++        final String name = groupName(chat.title, title.trim(), emoji, !ownCard && !emoji.equals(p.emoji));
++        if (!name.equals(chat.title)) {
++            mc().changeChatTitle(p.chatId, name);
++        }
++        if (ownCard) {
++            library.applyCard(p, name, emoji, hue1, hue2);
++            final String shown = emoji + " " + title.trim();
++            editControl(p.chatId, runtime(p.chatId).card.messageId, cardText(shown), 0, shown.length(), cardQuery(p), bold(shown.length()), null);
++        }
++    }
++
++    /**
++     * The group's name for a playlist's name and emoji. The emoji is part of it in the groups the Music tab makes; a group
++     * the user picked may have none in its name, and gets none unless there is no other place for it.
++     */
++    static String groupName(String before, String title, String emoji, boolean needsEmoji) {
++        return needsEmoji || MusicLibrary.splitTitle(before)[0] != null ? emoji + " " + title : title;
++    }
++
++    /**
++     * The picture a playlist had on this phone becomes its group's photo, which is its picture for everyone from then on.
++     * A group that has a photo keeps it. Without a connection this is tried again when the group is read next.
++     */
++    private void sendPhoto(MusicLibrary.Playlist p) {
++        final Runtime rt = runtime(p.chatId);
++        final TLRPC.Chat chat = getChat(p);
++        if (!p.photoPending || rt.sendingPhoto || chat == null) {
++            return;
++        }
++        if (ChatObject.hasPhoto(chat) || !ChatObject.canChangeChatInfo(chat)) {
++            library.dropPhoto(p);
++            return;
++        }
++        rt.sendingPhoto = true;
++        final File photo = library.photoFile(p);
++        // Telegram uploads nothing from the app's own folder: it goes out from the cache.
++        final File copy = new File(FileLoader.getDirectory(FileLoader.MEDIA_DIR_CACHE), photo.getName());
++        Utilities.globalQueue.postRunnable(() -> {
++            final boolean copied = AndroidUtilities.copyFileSafe(photo, copy);
++            AndroidUtilities.runOnUIThread(() -> {
++                if (!copied) {
++                    rt.sendingPhoto = false;
++                    return;
++                }
++                FileLoader.getInstance(currentAccount).uploadFile(copy.getPath(), uploaded -> {
++                    // The picture can be taken away, or another one set, while it is on its way.
++                    if (uploaded == null || !p.photoPending) {
++                        rt.sendingPhoto = false;
++                        copy.delete();
++                    } else {
++                        sendPhoto(p, chat, uploaded, copy);
++                    }
++                });
++            });
++        });
++    }
++
++    private void sendPhoto(MusicLibrary.Playlist p, TLRPC.Chat chat, TLRPC.InputFile uploaded, File copy) {
++        final Runtime rt = runtime(chat.id);
++        final TLRPC.TL_inputChatUploadedPhoto photo = new TLRPC.TL_inputChatUploadedPhoto();
++        photo.flags |= 1;
++        photo.file = uploaded;
++        final TLObject request;
++        if (ChatObject.isChannel(chat)) {
++            final TLRPC.TL_channels_editPhoto req = new TLRPC.TL_channels_editPhoto();
++            req.channel = mc().getInputChannel(chat.id);
++            req.photo = photo;
++            request = req;
++        } else {
++            final TLRPC.TL_messages_editChatPhoto req = new TLRPC.TL_messages_editChatPhoto();
++            req.chat_id = chat.id;
++            req.photo = photo;
++            request = req;
++        }
++        cm().sendRequest(request, (res, err) -> AndroidUtilities.runOnUIThread(() -> {
++            if (res instanceof TLRPC.Updates) {
++                final TLRPC.Updates updates = (TLRPC.Updates) res;
++                mc().putChats(updates.chats, false);
++                mc().processUpdates(updates, false);
++                final TLRPC.ChatPhoto now = ChatObject.getPhoto(mc().getChat(chat.id));
++                if (now != null && now.photo_big != null) {
++                    // It is this very picture, so it need not be loaded.
++                    copy.renameTo(FileLoader.getInstance(currentAccount).getPathToAttach(now.photo_big, true));
++                }
++            } else {
++                copy.delete();
++                if (err != null) {
++                    FileLog.e("music: group photo failed " + err.text);
++                }
++            }
++            rt.sendingPhoto = false;
++            if (p.photoPending && (res instanceof TLRPC.Updates || err != null && isRefusal(err.code))) {
++                library.dropPhoto(p);
++            }
++        }));
++    }
++
++    /** Takes a shared playlist's picture away. It is the group's photo, so it goes for everyone. */
++    public void removePhoto(MusicLibrary.Playlist p) {
++        if (!p.isShared() || !canEdit(p)) {
++            return;
++        }
++        if (p.photoPending) {
++            library.dropPhoto(p);
++        }
++        if (ChatObject.hasPhoto(getChat(p))) {
++            mc().changeChatAvatar(p.chatId, null, null, null, null, 0, null, null, null, null);
++        }
++    }
++
++    /** Whether asking again would bring the same answer; not so for a wait or trouble on Telegram's side. */
++    static boolean isRefusal(int errorCode) {
++        return errorCode >= 400 && errorCode < 420;
++    }
++
++    /** Tells the screens when a group got another photo, in the Music tab or in its chat: it is its playlist's picture. */
++    private void checkPhotos() {
++        for (MusicLibrary.Playlist p : library.getPlaylists()) {
++            final TLRPC.Chat chat = getChat(p);
++            if (chat == null) {
++                continue;
++            }
++            final Runtime rt = runtime(chat.id);
++            final long photoId = ChatObject.hasPhoto(chat) ? chat.photo.photo_id : 0;
++            if (photoId != 0 && p.photoPending && !rt.sendingPhoto) {
++                // The group got one before the playlist's own was sent.
++                library.dropPhoto(p);
++            }
++            if (rt.photoId != photoId) {
++                rt.photoId = photoId;
++                notifySession(p);
++            }
 +        }
 +    }
 +
@@ -2065,6 +2229,7 @@ index 0000000..b5e0345
 +                    }
 +                }
 +                maybeAllowInvites(p);
++                sendPhoto(p);
 +                notifySession(p);
 +                final Runtime rt = runtime(p.chatId);
 +                if (p.cardPending && rt.card == null && !rt.sendingCard) {
@@ -2250,7 +2415,8 @@ index 0000000..b5e0345
 +                p.cardPending = false;
 +                if (rt.card == null || c.messageId >= rt.card.messageId) {
 +                    rt.card = c;
-+                    library.applyCard(p, c.emoji, c.hue1, c.hue2);
++                    final TLRPC.Chat chat = getChat(p);
++                    library.applyCard(p, chat == null ? groupTitle(p) : chat.title, c.emoji, c.hue1, c.hue2);
 +                }
 +                break;
 +            case Control.ORDER:
@@ -2323,13 +2489,19 @@ index 0000000..b5e0345
 +            posting.onSendError((Integer) args[0]);
 +        } else if (id == NotificationCenter.updateInterfaces) {
 +            final int mask = (Integer) args[0];
-+            if ((mask & MessagesController.UPDATE_MASK_CHAT_NAME) != 0) {
++            final boolean name = (mask & MessagesController.UPDATE_MASK_CHAT_NAME) != 0;
++            if (name) {
 +                for (MusicLibrary.Playlist p : library.getPlaylists()) {
 +                    final TLRPC.Chat chat = getChat(p);
 +                    if (chat != null) {
 +                        library.applyChatTitle(p, chat.title);
 +                    }
 +                }
++            }
++            // That a photo is gone comes as a new name does. When it was removed here, the notice about a photo comes too,
++            // but before the group has none.
++            if (name || (mask & (MessagesController.UPDATE_MASK_AVATAR | MessagesController.UPDATE_MASK_CHAT_AVATAR)) != 0) {
++                checkPhotos();
 +            }
 +        }
 +    }
@@ -2545,10 +2717,10 @@ index 0000000..b5e0345
 +}
 diff --git a/TMessagesProj/src/main/java/org/telegram/messenger/music/MusicLibrary.java b/TMessagesProj/src/main/java/org/telegram/messenger/music/MusicLibrary.java
 new file mode 100644
-index 0000000..216b6f7
+index 0000000..912627f
 --- /dev/null
 +++ b/TMessagesProj/src/main/java/org/telegram/messenger/music/MusicLibrary.java
-@@ -0,0 +1,2072 @@
+@@ -0,0 +1,2212 @@
 +/*
 + * Music tab concept for Telegram for Android.
 + * It is licensed under GNU GPL v. 2 or later, like the rest of the app.
@@ -2566,6 +2738,7 @@ index 0000000..216b6f7
 +import org.json.JSONObject;
 +import org.telegram.messenger.AndroidUtilities;
 +import org.telegram.messenger.ApplicationLoader;
++import org.telegram.messenger.ChatObject;
 +import org.telegram.messenger.FileLoader;
 +import org.telegram.messenger.FileLog;
 +import org.telegram.messenger.MessageObject;
@@ -2753,6 +2926,13 @@ index 0000000..216b6f7
 +        boolean keepOrder;
 +        /** The group has no card yet: sharing was cut short. */
 +        boolean cardPending;
++        /**
++         * The playlist's own picture: a file in {@link #photosDir}, or null. A shared playlist has none of its own, its
++         * group's photo is its picture.
++         */
++        String photo;
++        /** The playlist was shared a moment ago and its group is still to get {@link #photo}. */
++        boolean photoPending;
 +
 +        public boolean isShared() {
 +            return chatId != 0;
@@ -2770,9 +2950,9 @@ index 0000000..216b6f7
 +            return false;
 +        }
 +
-+        /** Whether something is left to do in the group: songs or a card to post, or this user's session to close. */
++        /** Whether something is left to do in the group: songs, a card or a picture to post, or this user's session to close. */
 +        boolean isUnfinished() {
-+            return isShared() && (cardPending || myLiveMsgId != 0 || isPosting());
++            return isShared() && (cardPending || photoPending || myLiveMsgId != 0 || isPosting());
 +        }
 +
 +        public List<Item> sortedItems() {
@@ -3528,17 +3708,130 @@ index 0000000..216b6f7
 +        return p;
 +    }
 +
-+    public void renamePlaylist(Playlist p, String title) {
++    /** A new name and look for a playlist on this phone. */
++    public void editPlaylist(Playlist p, String title, String emoji, int hue1, int hue2) {
 +        if (p == null || TextUtils.isEmpty(title)) {
 +            return;
 +        }
 +        p.title = title.trim();
++        if (!TextUtils.isEmpty(emoji)) {
++            p.emoji = emoji;
++        }
++        p.hue1 = hue1;
++        p.hue2 = hue2;
 +        touch(p);
 +    }
 +
 +    private void touch(Playlist p) {
 +        p.updatedAt = System.currentTimeMillis();
 +        changed();
++    }
++
++    // ------------------------------------------------------------------ playlist pictures
++
++    /** What a playlist shows as its picture. */
++    public static final int PICTURE_COVER = 0;
++    public static final int PICTURE_OWN = 1;
++    public static final int PICTURE_GROUP = 2;
++
++    /**
++     * A shared playlist and its group are one, so they have one picture: the group's photo. Until the group has the one
++     * the playlist came with, the playlist's own shows. Without a picture it is the emoji cover.
++     */
++    static int pictureKind(boolean shared, boolean hasOwn, boolean ownPending, boolean groupHasPhoto) {
++        if (shared) {
++            return hasOwn && ownPending ? PICTURE_OWN : groupHasPhoto ? PICTURE_GROUP : PICTURE_COVER;
++        }
++        return hasOwn ? PICTURE_OWN : PICTURE_COVER;
++    }
++
++    public int pictureKind(Playlist p) {
++        return pictureKind(p.isShared(), p.photo != null, p.photoPending, ChatObject.hasPhoto(MusicCloud.getInstance(currentAccount).getChat(p)));
++    }
++
++    private File photosDir() {
++        return new File(ApplicationLoader.getFilesDirFixed(), "music_photos_" + currentAccount);
++    }
++
++    /** The file of the playlist's own picture, or null. */
++    public File photoFile(Playlist p) {
++        return p == null || p.photo == null ? null : new File(photosDir(), p.photo);
++    }
++
++    /**
++     * Gives a playlist on this phone a picture, or takes it away (null). The picture is copied: the one that was chosen
++     * lies in the cache, which can be cleared at any time.
++     */
++    public void setPhoto(Playlist p, File source, Runnable done) {
++        if (source == null) {
++            setPhoto(p, null);
++            if (done != null) {
++                done.run();
++            }
++            return;
++        }
++        final File dir = photosDir();
++        // A new name every time, so that nothing shows the old picture from memory.
++        final String name = newId("ph_") + ".jpg";
++        Utilities.globalQueue.postRunnable(() -> {
++            dir.mkdirs();
++            final boolean copied = AndroidUtilities.copyFileSafe(source, new File(dir, name));
++            AndroidUtilities.runOnUIThread(() -> {
++                if (copied) {
++                    setPhoto(p, name);
++                }
++                if (done != null) {
++                    done.run();
++                }
++            });
++        });
++    }
++
++    private void setPhoto(Playlist p, String name) {
++        // Shared meanwhile: the group's photo is its picture now.
++        if (p.isShared() || TextUtils.equals(p.photo, name)) {
++            return;
++        }
++        p.photo = name;
++        touch(p);
++    }
++
++    /** The group has the playlist's picture now, or did not take it: from here on the group's photo is its picture. */
++    void dropPhoto(Playlist p) {
++        p.photo = null;
++        p.photoPending = false;
++        touch(p);
++    }
++
++    /**
++     * Deletes the pictures no playlist has any more. Done when Music starts, not when a picture is replaced: a deleted
++     * playlist can come back with Undo.
++     */
++    private void deleteUnusedPhotos() {
++        final File dir = photosDir();
++        final List<String> unused = matchPhotos(playlists.values(), dir.list());
++        if (!unused.isEmpty()) {
++            Utilities.globalQueue.postRunnable(() -> {
++                for (String name : unused) {
++                    new File(dir, name).delete();
++                }
++            });
++        }
++    }
++
++    /** Takes pictures whose file is gone from their playlists, and returns the files that are no playlist's picture. */
++    static List<String> matchPhotos(Collection<Playlist> playlists, String[] files) {
++        final ArrayList<String> unused = new ArrayList<>();
++        if (files != null) {
++            Collections.addAll(unused, files);
++        }
++        for (Playlist p : playlists) {
++            if (p.photo != null && !unused.remove(p.photo)) {
++                p.photo = null;
++                p.photoPending = false;
++            }
++        }
++        return unused;
 +    }
 +
 +    public static final class DeletedPlaylist {
@@ -3812,7 +4105,7 @@ index 0000000..216b6f7
 +
 +    /** Splits a group title like "🎉 Party" into its emoji and name. */
 +    static String[] splitTitle(String title) {
-+        if (TextUtils.isEmpty(title)) {
++        if (title == null || title.isEmpty()) {
 +            return new String[]{null, ""};
 +        }
 +        final String t = title.trim();
@@ -3832,6 +4125,7 @@ index 0000000..216b6f7
 +        setHome(p, chatId);
 +        p.keepOrder = true;
 +        p.cardPending = true;
++        p.photoPending = p.photo != null;
 +        touch(p);
 +    }
 +
@@ -3846,6 +4140,7 @@ index 0000000..216b6f7
 +        p.together = false;
 +        p.keepOrder = false;
 +        p.cardPending = false;
++        p.photoPending = false;
 +        p.orderIds.clear();
 +        p.orderT = 0;
 +        p.orderBy = 0;
@@ -3871,7 +4166,7 @@ index 0000000..216b6f7
 +        p.id = newId("pl_");
 +        p.chatId = chatId;
 +        final String[] parts = splitTitle(groupTitle);
-+        p.emoji = !TextUtils.isEmpty(emoji) ? emoji : parts[0] != null ? parts[0] : PLAYLIST_EMOJI[0];
++        p.emoji = sharedEmoji(groupTitle, emoji, PLAYLIST_EMOJI[0]);
 +        p.title = TextUtils.isEmpty(parts[1]) ? "Playlist" : parts[1];
 +        final int seed = (int) (Math.abs(chatId) % PLAYLIST_HUES.length);
 +        p.hue1 = hue1 >= 0 ? hue1 : PLAYLIST_HUES[seed];
@@ -3911,7 +4206,7 @@ index 0000000..216b6f7
 +        }
 +        final String[] parts = splitTitle(groupTitle);
 +        final String title = TextUtils.isEmpty(parts[1]) ? p.title : parts[1];
-+        final String emoji = parts[0] != null ? parts[0] : p.emoji;
++        final String emoji = sharedEmoji(groupTitle, null, p.emoji);
 +        if (!TextUtils.equals(title, p.title) || !TextUtils.equals(emoji, p.emoji)) {
 +            p.title = title;
 +            p.emoji = emoji;
@@ -3919,9 +4214,19 @@ index 0000000..216b6f7
 +        }
 +    }
 +
-+    void applyCard(Playlist p, String emoji, int hue1, int hue2) {
++    /**
++     * A shared playlist's emoji. The one in the group's name counts: every admin can change the name, but only its author
++     * the card. The card's is for a group whose name has none.
++     */
++    static String sharedEmoji(String groupTitle, String cardEmoji, String otherwise) {
++        final String inTitle = splitTitle(groupTitle)[0];
++        return inTitle != null ? inTitle : cardEmoji != null && !cardEmoji.isEmpty() ? cardEmoji : otherwise;
++    }
++
++    void applyCard(Playlist p, String groupTitle, String cardEmoji, int hue1, int hue2) {
 +        boolean changed = false;
-+        if (!TextUtils.isEmpty(emoji) && !emoji.equals(p.emoji)) {
++        final String emoji = sharedEmoji(groupTitle, cardEmoji, p.emoji);
++        if (!TextUtils.equals(emoji, p.emoji)) {
 +            p.emoji = emoji;
 +            changed = true;
 +        }
@@ -4450,6 +4755,10 @@ index 0000000..216b6f7
 +            o.put("myLiveMsgId", p.myLiveMsgId);
 +            o.put("keepOrder", p.keepOrder);
 +            o.put("cardPending", p.cardPending);
++            if (p.photo != null) {
++                o.put("photo", p.photo);
++                o.put("photoPending", p.photoPending);
++            }
 +            final JSONArray items = new JSONArray();
 +            for (Item item : p.items) {
 +                final JSONObject io = new JSONObject();
@@ -4560,6 +4869,8 @@ index 0000000..216b6f7
 +                p.myLiveMsgId = o.optInt("myLiveMsgId");
 +                p.keepOrder = p.chatId != 0 && o.optBoolean("keepOrder");
 +                p.cardPending = p.chatId != 0 && o.optBoolean("cardPending");
++                p.photo = optString(o, "photo");
++                p.photoPending = p.photo != null && p.chatId != 0 && o.optBoolean("photoPending");
 +                boolean ranksValid = true;
 +                final JSONArray items = o.optJSONArray("items");
 +                for (int k = 0; items != null && k < items.length(); k++) {
@@ -4594,6 +4905,7 @@ index 0000000..216b6f7
 +            for (int i = 0; dismissed != null && i < dismissed.length(); i++) {
 +                dismissedChats.add(dismissed.getLong(i));
 +            }
++            deleteUnusedPhotos();
 +        } catch (Exception e) {
 +            FileLog.e(e);
 +        }
@@ -6846,6 +7158,27 @@ index 3fa7042..82d4d96 100644
                  playbackSpeedButton.setVisibility(View.VISIBLE);
              } else {
                  playbackSpeedButton.setVisibility(View.GONE);
+diff --git a/TMessagesProj/src/main/java/org/telegram/ui/Components/AvatarConstructorFragment.java b/TMessagesProj/src/main/java/org/telegram/ui/Components/AvatarConstructorFragment.java
+index 828c8df..c9efa5c 100644
+--- a/TMessagesProj/src/main/java/org/telegram/ui/Components/AvatarConstructorFragment.java
++++ b/TMessagesProj/src/main/java/org/telegram/ui/Components/AvatarConstructorFragment.java
+@@ -7,6 +7,7 @@ import static org.telegram.messenger.LocaleController.getString;
+ import static org.telegram.ui.Components.ImageUpdater.FOR_TYPE_CHANNEL;
+ import static org.telegram.ui.Components.ImageUpdater.FOR_TYPE_COMMUNITY;
+ import static org.telegram.ui.Components.ImageUpdater.FOR_TYPE_GROUP;
++import static org.telegram.ui.Components.ImageUpdater.FOR_TYPE_PLAYLIST;
+ import static org.telegram.ui.Components.ImageUpdater.TYPE_SUGGEST_PHOTO_FOR_USER;
+ 
+ import android.animation.Animator;
+@@ -505,6 +506,8 @@ public class AvatarConstructorFragment extends BaseFragment {
+             buttonText = getString(R.string.SetCommunityPhoto);
+         } else if (imageUpdater.setForType == FOR_TYPE_GROUP) {
+             buttonText = getString(R.string.SetGroupPhoto);
++        } else if (imageUpdater.setForType == FOR_TYPE_PLAYLIST) {
++            buttonText = getString(R.string.MusicTabSetPhoto);
+         } else if (avatarFor != null && avatarFor.type == TYPE_SUGGEST_PHOTO_FOR_USER) {
+             buttonText = getString(R.string.SuggestPhoto);
+         } else {
 diff --git a/TMessagesProj/src/main/java/org/telegram/ui/Components/FragmentContextView.java b/TMessagesProj/src/main/java/org/telegram/ui/Components/FragmentContextView.java
 index e8deeca..6c6e53d 100644
 --- a/TMessagesProj/src/main/java/org/telegram/ui/Components/FragmentContextView.java
@@ -6859,6 +7192,18 @@ index e8deeca..6c6e53d 100644
                              playbackSpeedButton.setAlpha(1.0f);
                              playbackSpeedButton.setEnabled(true);
                              titleTextView.setPadding(0, 0, dp(44) + joinButtonWidth, 0);
+diff --git a/TMessagesProj/src/main/java/org/telegram/ui/Components/ImageUpdater.java b/TMessagesProj/src/main/java/org/telegram/ui/Components/ImageUpdater.java
+index 064f71e..f16cb81 100644
+--- a/TMessagesProj/src/main/java/org/telegram/ui/Components/ImageUpdater.java
++++ b/TMessagesProj/src/main/java/org/telegram/ui/Components/ImageUpdater.java
+@@ -76,6 +76,7 @@ public class ImageUpdater implements NotificationCenter.NotificationCenterDelega
+     public final static int FOR_TYPE_CHANNEL = 1;
+     public final static int FOR_TYPE_GROUP = 2;
+     public final static int FOR_TYPE_COMMUNITY = 3;
++    public final static int FOR_TYPE_PLAYLIST = 4;
+ 
+     public BaseFragment parentFragment;
+     private ImageUpdaterDelegate delegate;
 diff --git a/TMessagesProj/src/main/java/org/telegram/ui/Components/VideoPlayer.java b/TMessagesProj/src/main/java/org/telegram/ui/Components/VideoPlayer.java
 index ebee685..146772c 100644
 --- a/TMessagesProj/src/main/java/org/telegram/ui/Components/VideoPlayer.java
@@ -6918,7 +7263,7 @@ index 52638cf..d92e686 100644
                                          url = url.replace("tg:resolve", "tg://telegram.org").replace("tg://resolve", "tg://telegram.org");
                                          data = Uri.parse(url);
 diff --git a/TMessagesProj/src/main/java/org/telegram/ui/MainTabsActivity.java b/TMessagesProj/src/main/java/org/telegram/ui/MainTabsActivity.java
-index ff1bbd6..12dd65e 100644
+index ff1bbd6..9086745 100644
 --- a/TMessagesProj/src/main/java/org/telegram/ui/MainTabsActivity.java
 +++ b/TMessagesProj/src/main/java/org/telegram/ui/MainTabsActivity.java
 @@ -54,6 +54,7 @@ import org.telegram.messenger.R;
@@ -6981,7 +7326,18 @@ index ff1bbd6..12dd65e 100644
       * {@link #prepareDialogsActivity} places Chats before the fragment is created.
       */
      private boolean newsTabShown, callsTabShown;
-@@ -333,7 +338,9 @@ public class MainTabsActivity extends ViewPagerActivity implements NotificationC
+@@ -173,7 +178,9 @@ public class MainTabsActivity extends ViewPagerActivity implements NotificationC
+         Bulletin.Delegate delegate = new Bulletin.Delegate() {
+             @Override
+             public int getBottomOffset(int tag) {
+-                return navigationBarHeight + dp(DialogsActivity.MAIN_TABS_HEIGHT + DialogsActivity.MAIN_TABS_MARGIN);
++                final BaseFragment page = getCurrentVisibleFragment();
++                return navigationBarHeight + dp(DialogsActivity.MAIN_TABS_HEIGHT + DialogsActivity.MAIN_TABS_MARGIN)
++                    + (page instanceof MusicActivity ? ((MusicActivity) page).getMiniPlayerSpace() : 0);
+             }
+         };
+ 
+@@ -333,7 +340,9 @@ public class MainTabsActivity extends ViewPagerActivity implements NotificationC
          checkOptionalTabs();
          checkReplacedFragments(false);
  
@@ -6992,7 +7348,7 @@ index ff1bbd6..12dd65e 100644
      }
  
      private void checkContactsTabBadge() {
-@@ -361,6 +368,9 @@ public class MainTabsActivity extends ViewPagerActivity implements NotificationC
+@@ -361,6 +370,9 @@ public class MainTabsActivity extends ViewPagerActivity implements NotificationC
          if (accountSwitchHint != null) {
              accountSwitchHint.hide();
          }
@@ -7002,7 +7358,7 @@ index ff1bbd6..12dd65e 100644
      }
  
      @Override
-@@ -377,7 +387,7 @@ public class MainTabsActivity extends ViewPagerActivity implements NotificationC
+@@ -377,7 +389,7 @@ public class MainTabsActivity extends ViewPagerActivity implements NotificationC
          tabs[INDEX_CHATS] = GlassTabView.createMainTab(context, resourceProvider, GlassTabView.TabAnimation.CHATS, R.string.MainTabsChats);
          tabs[INDEX_NEWS] = GlassTabView.createMainTab(context, resourceProvider, GlassTabView.TabAnimation.NEWS, R.string.NewsTitle);
          tabs[INDEX_CONTACTS] = GlassTabView.createMainTab(context, resourceProvider, GlassTabView.TabAnimation.CONTACTS, R.string.MainTabsContacts);
@@ -7011,7 +7367,7 @@ index ff1bbd6..12dd65e 100644
          tabs[INDEX_CALLS] = GlassTabView.createMainTab(context, resourceProvider, GlassTabView.TabAnimation.CALLS, R.string.MainTabsCalls);
          tabs[INDEX_PROFILE] = GlassTabView.createAvatar(context, resourceProvider, currentAccount, R.string.MainTabsProfile);
          tabs[INDEX_CHATS].setOnLongClickListener(this::openFoldersSelector);
-@@ -812,6 +822,8 @@ public class MainTabsActivity extends ViewPagerActivity implements NotificationC
+@@ -812,6 +824,8 @@ public class MainTabsActivity extends ViewPagerActivity implements NotificationC
              checkReplacedFragments(true);
              if (currentPosition != POSITION_PROFILE) {
                  dropFragmentAtPosition(POSITION_PROFILE);
@@ -7020,7 +7376,7 @@ index ff1bbd6..12dd65e 100644
              }
              if (pendingFolderId != null && currentPosition == positionChats() && dialogsActivity != null) {
                  dialogsActivity.scrollToFolder(pendingFolderId);
-@@ -893,7 +905,7 @@ public class MainTabsActivity extends ViewPagerActivity implements NotificationC
+@@ -893,7 +907,7 @@ public class MainTabsActivity extends ViewPagerActivity implements NotificationC
              args.putBoolean("needFinishFragment", false);
              args.putBoolean("hasMainTabs", true);
              return new ContactsActivity(args);
@@ -7029,7 +7385,7 @@ index ff1bbd6..12dd65e 100644
              if (callsTabShown) {
                  Bundle args = new Bundle();
                  args.putBoolean("needFinishFragment", false);
-@@ -902,7 +914,7 @@ public class MainTabsActivity extends ViewPagerActivity implements NotificationC
+@@ -902,7 +916,7 @@ public class MainTabsActivity extends ViewPagerActivity implements NotificationC
              }
              Bundle args = new Bundle();
              args.putBoolean("hasMainTabs", true);
@@ -7038,7 +7394,7 @@ index ff1bbd6..12dd65e 100644
          } else if (position == positionChats()) {
              Bundle args = new Bundle();
              args.putBoolean("hasMainTabs", true);
-@@ -1092,6 +1104,13 @@ public class MainTabsActivity extends ViewPagerActivity implements NotificationC
+@@ -1092,6 +1106,13 @@ public class MainTabsActivity extends ViewPagerActivity implements NotificationC
              checkContactsTabBadge();
          } else if (id == NotificationCenter.appConfigUpdated || id == NotificationCenter.currentUserPremiumStatusChanged || id == NotificationCenter.callTabsVisibleToggled) {
              checkOptionalTabs(); // news_feed changed (or Premium, for "premium"), or the user's Calls tab
@@ -7052,7 +7408,7 @@ index ff1bbd6..12dd65e 100644
          }
      }
  
-@@ -1123,7 +1142,7 @@ public class MainTabsActivity extends ViewPagerActivity implements NotificationC
+@@ -1123,7 +1144,7 @@ public class MainTabsActivity extends ViewPagerActivity implements NotificationC
              replaceFragmentAtPosition[1] = replaceFirst;
              replaceFragmentAtPosition[positionNewsOrContacts()] = true;
          }
@@ -7061,7 +7417,7 @@ index ff1bbd6..12dd65e 100644
          if (fragmentView != null && tabsView != null) {
              checkUi_optionalTabsVisible(fragmentView.isAttachedToWindow());
              checkContactsTabBadge();
-@@ -1173,7 +1192,7 @@ public class MainTabsActivity extends ViewPagerActivity implements NotificationC
+@@ -1173,7 +1194,7 @@ public class MainTabsActivity extends ViewPagerActivity implements NotificationC
          if (tabsView != null) {
              tabsView.setViewVisible(tabs[INDEX_NEWS], newsTabShown, animated);
              tabsView.setViewVisible(tabs[INDEX_CONTACTS], !newsTabShown, animated);
@@ -7070,7 +7426,7 @@ index ff1bbd6..12dd65e 100644
              tabsView.setViewVisible(tabs[INDEX_CALLS], callsTabShown, animated);
          }
      }
-@@ -1194,6 +1213,7 @@ public class MainTabsActivity extends ViewPagerActivity implements NotificationC
+@@ -1194,6 +1215,7 @@ public class MainTabsActivity extends ViewPagerActivity implements NotificationC
              .add(NotificationCenter.appConfigUpdated)
              .add(NotificationCenter.currentUserPremiumStatusChanged)
              .add(NotificationCenter.callTabsVisibleToggled)
@@ -7078,7 +7434,7 @@ index ff1bbd6..12dd65e 100644
              .addGlobal(NotificationCenter.appUpdateAvailable)
              .addGlobal(NotificationCenter.appUpdateLoading)
              .addGlobal(NotificationCenter.needSetDayNightTheme);
-@@ -1201,6 +1221,7 @@ public class MainTabsActivity extends ViewPagerActivity implements NotificationC
+@@ -1201,6 +1223,7 @@ public class MainTabsActivity extends ViewPagerActivity implements NotificationC
          // newsTabShown and callsTabShown are set in the constructor (Chats may already be placed); a change since then
          // goes through checkOptionalTabs(), which moves the pages with them
          checkOptionalTabs();
@@ -7086,7 +7442,7 @@ index ff1bbd6..12dd65e 100644
  
          return super.onFragmentCreate();
      }
-@@ -1354,6 +1375,47 @@ public class MainTabsActivity extends ViewPagerActivity implements NotificationC
+@@ -1354,6 +1377,47 @@ public class MainTabsActivity extends ViewPagerActivity implements NotificationC
          accountSwitchHintShown = true;
      }
  
@@ -7136,10 +7492,10 @@ index ff1bbd6..12dd65e 100644
  
 diff --git a/TMessagesProj/src/main/java/org/telegram/ui/Music/MusicActivity.java b/TMessagesProj/src/main/java/org/telegram/ui/Music/MusicActivity.java
 new file mode 100644
-index 0000000..b461e92
+index 0000000..a861ef4
 --- /dev/null
 +++ b/TMessagesProj/src/main/java/org/telegram/ui/Music/MusicActivity.java
-@@ -0,0 +1,1429 @@
+@@ -0,0 +1,1432 @@
 +/*
 + * Music tab concept for Telegram for Android.
 + * It is licensed under GNU GPL v. 2 or later, like the rest of the app.
@@ -7176,7 +7532,6 @@ index 0000000..b461e92
 +
 +import org.telegram.messenger.AndroidUtilities;
 +import org.telegram.messenger.LocaleController;
-+import org.telegram.messenger.MediaController;
 +import org.telegram.messenger.MessageObject;
 +import org.telegram.messenger.R;
 +import org.telegram.messenger.music.MusicLibrary;
@@ -7195,6 +7550,7 @@ index 0000000..b461e92
 +import org.telegram.ui.ChatActivity;
 +import org.telegram.ui.Components.AudioPlayerAlert;
 +import org.telegram.ui.Components.BackupImageView;
++import org.telegram.ui.Components.Bulletin;
 +import org.telegram.ui.Components.BulletinFactory;
 +import org.telegram.ui.Components.ItemOptions;
 +import org.telegram.ui.Components.LayoutHelper;
@@ -7293,6 +7649,13 @@ index 0000000..b461e92
 +        player.addListener(this);
 +        cloud.addListener(this);
 +        cloud.start();
++        // Messages show above the tabs and the mini player.
++        Bulletin.addDelegate(this, new Bulletin.Delegate() {
++            @Override
++            public int getBottomOffset(int tag) {
++                return navigationBarHeight + tabsHeight() + getMiniPlayerSpace();
++            }
++        });
 +        return super.onFragmentCreate();
 +    }
 +
@@ -7302,6 +7665,7 @@ index 0000000..b461e92
 +        player.removeListener(this);
 +        cloud.removeListener(this);
 +        AndroidUtilities.cancelRunOnUIThread(updateRowsRunnable);
++        Bulletin.removeDelegate(this);
 +        super.onFragmentDestroy();
 +    }
 +
@@ -7365,7 +7729,7 @@ index 0000000..b461e92
 +                } else if (id == MENU_ADD) {
 +                    MusicAddSheet.show(MusicActivity.this, null);
 +                } else if (id == MENU_NEW_PLAYLIST) {
-+                    MusicNewPlaylist.show(MusicActivity.this, null);
++                    presentFragment(MusicEditPlaylistActivity.forNew(null));
 +                }
 +            }
 +        });
@@ -7476,11 +7840,14 @@ index 0000000..b461e92
 +        }
 +    }
 +
-+    /** Someone started or stopped listening together in a shared playlist: the banner follows. */
++    /** Someone started or stopped listening together in a shared playlist, or its picture changed. */
 +    @Override
 +    public void onSessionChanged(MusicLibrary.Playlist p) {
 +        AndroidUtilities.cancelRunOnUIThread(updateRowsRunnable);
 +        AndroidUtilities.runOnUIThread(updateRowsRunnable, 150);
++        if (p != null && p == playingPlaylist()) {
++            updateMiniPlayer();
++        }
 +    }
 +
 +    /** Day and night: rows take their colours when they are made, so they are made again. */
@@ -7509,12 +7876,20 @@ index 0000000..b461e92
 +        return hasMainTabs ? dp(DialogsActivity.MAIN_TABS_HEIGHT + DialogsActivity.MAIN_TABS_MARGIN) : 0;
 +    }
 +
++    private boolean isMiniPlayerShown() {
++        return miniPlayer != null && miniPlayer.getVisibility() == View.VISIBLE;
++    }
++
++    /** What the mini player takes above the tabs. */
++    public int getMiniPlayerSpace() {
++        return isMiniPlayerShown() ? dp(68) : 0;
++    }
++
 +    private void updateListPadding() {
 +        if (listView == null) {
 +            return;
 +        }
-+        final boolean mini = miniPlayer != null && miniPlayer.getVisibility() == View.VISIBLE;
-+        final int extra = (hasMainTabs ? dp(DialogsActivity.MAIN_TABS_HEIGHT_WITH_MARGINS) : 0) + (mini ? dp(68) : 0);
++        final int extra = (hasMainTabs ? dp(DialogsActivity.MAIN_TABS_HEIGHT_WITH_MARGINS) : 0) + getMiniPlayerSpace();
 +        BaseFragmentSimpleGlass.setListViewParams(listView, mSystemInsets.top, mSystemInsets.bottom, ActionBar.getCurrentActionBarHeight(), extra);
 +        if (miniPlayer != null) {
 +            final FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) miniPlayer.getLayoutParams();
@@ -7528,6 +7903,7 @@ index 0000000..b461e92
 +    @Override
 +    public void onMusicLibraryChanged() {
 +        updateRows();
++        updateMiniPlayer();
 +    }
 +
 +    @Override
@@ -7549,7 +7925,7 @@ index 0000000..b461e92
 +
 +    @Override
 +    public void onMusicPlayerProgress() {
-+        if (miniPlayer != null && miniPlayer.getVisibility() == View.VISIBLE) {
++        if (isMiniPlayerShown()) {
 +            miniPlayer.updateProgress();
 +        }
 +    }
@@ -7781,7 +8157,7 @@ index 0000000..b461e92
 +                player.play(MusicPlayer.CONTEXT_LIBRARY, library.getLibraryTracks(), track, 0);
 +            }
 +        } else if (row.type == TYPE_PLAYLIST && row.data == null) {
-+            MusicNewPlaylist.show(this, null);
++            presentFragment(MusicEditPlaylistActivity.forNew(null));
 +        } else if (row.type == TYPE_PLAYLIST) {
 +            openPlaylist((MusicLibrary.Playlist) row.data, false);
 +        } else if (row.type == TYPE_ARTIST) {
@@ -7833,7 +8209,7 @@ index 0000000..b461e92
 +
 +    void showTrackOptions(View anchor, MusicLibrary.Track track) {
 +        final ItemOptions options = ItemOptions.makeOptions(this, anchor);
-+        options.add(R.drawable.msg_add, getString(R.string.MusicTabAddToPlaylist), () -> MusicNewPlaylist.pickPlaylist(this, Collections.singletonList(track)));
++        options.add(R.drawable.msg_add, getString(R.string.MusicTabAddToPlaylist), () -> MusicPlaylistPicker.show(this, Collections.singletonList(track)));
 +        if (!track.isFromPhone() && track.dialogId != 0) {
 +            options.add(R.drawable.msg_message, getString(R.string.MusicTabShowInChat), () -> openMessage(track));
 +        }
@@ -7875,16 +8251,17 @@ index 0000000..b461e92
 +        }
 +    }
 +
-+    private void openNowPlaying() {
++    /** The playlist the song playing now is played from, or null. */
++    private MusicLibrary.Playlist playingPlaylist() {
 +        final String ctx = player.getContext();
-+        if (ctx != null && ctx.startsWith("playlist:")) {
-+            final MusicLibrary.Playlist p = library.getPlaylist(ctx.substring("playlist:".length()));
-+            if (p != null) {
-+                openPlaylist(p, false);
-+                return;
-+            }
-+        }
-+        if (getParentActivity() != null) {
++        return ctx != null && ctx.startsWith("playlist:") ? library.getPlaylist(ctx.substring("playlist:".length())) : null;
++    }
++
++    private void openNowPlaying() {
++        final MusicLibrary.Playlist p = playingPlaylist();
++        if (p != null) {
++            openPlaylist(p, false);
++        } else if (getParentActivity() != null) {
 +            showDialog(new AudioPlayerAlert(getContext(), getResourceProvider()));
 +        }
 +    }
@@ -7967,17 +8344,10 @@ index 0000000..b461e92
 +
 +        void set(MusicLibrary.Track track) {
 +            title.setText(track.title);
-+            final String ctx = player.getContext();
-+            CharSequence sub = track.artistName() == null ? getString(R.string.AudioUnknownArtist) : track.artistName();
-+            if (ctx != null && ctx.startsWith("playlist:")) {
-+                final MusicLibrary.Playlist p = library.getPlaylist(ctx.substring("playlist:".length()));
-+                if (p != null) {
-+                    sub = sub + ", " + p.title;
-+                }
-+            }
-+            subtitle.setText(sub);
-+            final MessageObject messageObject = library.getMessageObject(track);
-+            MusicArt.setTrackCover(cover, track, messageObject, 40, 8);
++            final MusicLibrary.Playlist p = playingPlaylist();
++            final String artist = track.artistName() == null ? getString(R.string.AudioUnknownArtist) : track.artistName();
++            subtitle.setText(p == null ? artist : artist + ", " + p.title);
++            MusicArt.setTrackCover(cover, track, library.getMessageObject(track), p, 40, 8);
 +            playDrawable.setPause(player.isPlaying(), true);
 +            playButton.setContentDescription(getString(player.isPlaying() ? R.string.AccActionPause : R.string.AccActionPlay));
 +            invalidate();
@@ -8114,7 +8484,7 @@ index 0000000..b461e92
 +                    final MusicTrackCell cell = (MusicTrackCell) holder.itemView;
 +                    final MusicLibrary.Track track = (MusicLibrary.Track) row.data;
 +                    final String artist = track.artistName() == null ? getString(R.string.AudioUnknownArtist) : track.artistName();
-+                    cell.set(track, library.getMessageObject(track), artist, 0, row.divider);
++                    cell.set(track, library.getMessageObject(track), null, artist, 0, row.divider);
 +                    cell.setCurrent(track == player.currentTrack(), player.isPlaying());
 +                    cell.setHighlighted(library.recentlyAdded.contains(track.key));
 +                    cell.menuButton.setOnClickListener(v -> showTrackOptions(v, track));
@@ -8125,7 +8495,7 @@ index 0000000..b461e92
 +                    if (p == null) {
 +                        ((MusicRowCell) holder.itemView).setNew(getString(R.string.MusicTabNewPlaylist), row.divider);
 +                    } else {
-+                        ((MusicRowCell) holder.itemView).setPlaylist(p, playlistSubtitle(p), row.divider);
++                        ((MusicRowCell) holder.itemView).setPlaylist(p, MusicFormat.playlistLine(library, p), row.divider);
 +                    }
 +                    break;
 +                }
@@ -8158,18 +8528,6 @@ index 0000000..b461e92
 +
 +    private static boolean opensTab(Row row) {
 +        return row.type == TYPE_HEADER && row.data instanceof Integer && (Integer) row.data >= 0;
-+    }
-+
-+    CharSequence playlistSubtitle(MusicLibrary.Playlist p) {
-+        final List<MusicLibrary.Track> tracks = library.playlistTracks(p);
-+        final StringBuilder sb = new StringBuilder(LocaleController.formatPluralString("MusicTabSongsCount", tracks.size()));
-+        if (!tracks.isEmpty()) {
-+            sb.append(", ").append(MusicLibrary.formatTotal(library.totalDuration(tracks)));
-+        }
-+        if (p.isShared()) {
-+            sb.append(", ").append(LocaleController.formatPluralString("MusicTabMembersCount", p.memberIds.size()));
-+        }
-+        return sb;
 +    }
 +
 +    // ------------------------------------------------------------------ views
@@ -8340,10 +8698,11 @@ index 0000000..b461e92
 +                    // keeps its playlist's id, not its place, which is unknown while the shelf is being refreshed.
 +                    if (position == 0) {
 +                        card.setNew(getString(R.string.MusicTabNewPlaylist));
-+                        card.setOnClickListener(v -> MusicNewPlaylist.show(MusicActivity.this, null));
++                        card.setOnClickListener(v -> presentFragment(MusicEditPlaylistActivity.forNew(null)));
 +                    } else {
 +                        final MusicLibrary.Playlist p = items.get(position - 1);
-+                        card.set(MusicArt.playlistCover(p, dp(18)), p.title, LocaleController.formatPluralString("MusicTabSongsCount", p.items.size()), p.isShared() ? library.liveListeners(p).size() : -1);
++                        MusicArt.setPlaylistCover(card.image, currentAccount, p, 140, 18);
++                        card.set(p.title, LocaleController.formatPluralString("MusicTabSongsCount", p.items.size()), p.isShared() ? library.liveListeners(p).size() : -1);
 +                        final String playlistId = p.id;
 +                        card.setOnClickListener(v -> openPlaylist(playlistId, false));
 +                    }
@@ -8394,7 +8753,8 @@ index 0000000..b461e92
 +                @Override
 +                public void onBindViewHolder(RecyclerView.ViewHolder holder, int position) {
 +                    final MusicLibrary.Artist a = items.get(position);
-+                    ((CardView) holder.itemView).set(MusicArt.artistCover(a.name), a.name, null, -1);
++                    ((CardView) holder.itemView).image.setImageDrawable(MusicArt.artistCover(a.name));
++                    ((CardView) holder.itemView).set(a.name, null, -1);
 +                    final String name = a.name;
 +                    holder.itemView.setOnClickListener(v -> presentFragment(MusicCollectionActivity.forArtist(name)));
 +                }
@@ -8422,7 +8782,7 @@ index 0000000..b461e92
 +
 +    /** A cover with a title and a subtitle under it; round for artists. */
 +    private class CardView extends LinearLayout {
-+        private final BackupImageView image;
++        final BackupImageView image;
 +        private final TextView title;
 +        private final TextView subtitle;
 +        private final TextView liveBadge;
@@ -8466,8 +8826,7 @@ index 0000000..b461e92
 +            setBackground(Theme.createSimpleSelectorRoundRectDrawable(dp(16), 0, getThemedColor(Theme.key_listSelector)));
 +        }
 +
-+        void set(android.graphics.drawable.Drawable cover, CharSequence titleText, CharSequence subtitleText, int live) {
-+            image.setImageDrawable(cover);
++        void set(CharSequence titleText, CharSequence subtitleText, int live) {
 +            title.setText(titleText);
 +            // A card that showed New playlist (in accent) can come back for a playlist once the shelf scrolls.
 +            title.setTextColor(getThemedColor(Theme.key_windowBackgroundWhiteBlackText));
@@ -8558,7 +8917,7 @@ index 0000000..b461e92
 +            final int[] hues = MusicArt.huesFor(album.title + album.artist);
 +            image.setRoundRadius(dp(14));
 +            if (messageObject != null && (messageObject.audioCover != null || messageObject.getDocument() != null && !messageObject.getDocument().thumbs.isEmpty())) {
-+                MusicArt.setTrackCover(image, first, messageObject, 160, 14);
++                MusicArt.setTrackCover(image, first, messageObject, null, 160, 14);
 +            } else {
 +                image.setImageDrawable(new MusicArt.CoverDrawable(hues[0], hues[1], MusicArt.initials(album.title), dp(14)));
 +            }
@@ -8571,10 +8930,10 @@ index 0000000..b461e92
 +}
 diff --git a/TMessagesProj/src/main/java/org/telegram/ui/Music/MusicAddSheet.java b/TMessagesProj/src/main/java/org/telegram/ui/Music/MusicAddSheet.java
 new file mode 100644
-index 0000000..282af60
+index 0000000..3028adf
 --- /dev/null
 +++ b/TMessagesProj/src/main/java/org/telegram/ui/Music/MusicAddSheet.java
-@@ -0,0 +1,94 @@
+@@ -0,0 +1,89 @@
 +/*
 + * Music tab concept for Telegram for Android.
 + * It is licensed under GNU GPL v. 2 or later, like the rest of the app.
@@ -8597,8 +8956,8 @@ index 0000000..282af60
 +import java.util.ArrayList;
 +
 +/**
-+ * Add music: from chats and channels, songs friends shared, Saved Messages or files on the phone; inside a playlist also
-+ * from Music itself. Every source ends in the same library, and songs already there are skipped.
++ * Add music: from chats and channels, Saved Messages or files on the phone; inside a playlist also from Music itself.
++ * Every source ends in the same library, and songs already there are skipped.
 + */
 +final class MusicAddSheet {
 +
@@ -8622,11 +8981,6 @@ index 0000000..282af60
 +        items.add(getString(R.string.MusicTabFromChats));
 +        icons.add(R.drawable.msg_channel);
 +        actions.add(() -> openChatPicker(fragment, playlistId));
-+
-+        // Everything friends sent in private chats in one list, without opening each chat.
-+        items.add(getString(R.string.MusicTabFromFriends));
-+        icons.add(R.drawable.msg_contacts);
-+        actions.add(() -> fragment.presentFragment(MusicPickSongsActivity.forFriends(playlistId)));
 +
 +        items.add(getString(R.string.SavedMessages));
 +        icons.add(R.drawable.msg_saved);
@@ -8671,10 +9025,10 @@ index 0000000..282af60
 +}
 diff --git a/TMessagesProj/src/main/java/org/telegram/ui/Music/MusicArt.java b/TMessagesProj/src/main/java/org/telegram/ui/Music/MusicArt.java
 new file mode 100644
-index 0000000..9e1a00d
+index 0000000..ee25431
 --- /dev/null
 +++ b/TMessagesProj/src/main/java/org/telegram/ui/Music/MusicArt.java
-@@ -0,0 +1,278 @@
+@@ -0,0 +1,295 @@
 +/*
 + * Music tab concept for Telegram for Android.
 + * It is licensed under GNU GPL v. 2 or later, like the rest of the app.
@@ -8712,8 +9066,9 @@ index 0000000..9e1a00d
 +import org.telegram.ui.Components.BackupImageView;
 +
 +/**
-+ * Covers for songs, playlists and artists. A song's own artwork is used whenever it has one; see {@link MusicCovers} for
-+ * where that is found and {@link MusicCoverPainter} for the pictures drawn for the rest.
++ * Covers for songs, playlists and artists. A song's own artwork is used whenever it has one, and in a playlist the
++ * playlist's profile picture for the rest: see {@link MusicCovers} for where artwork is found, {@link MusicPhoto} for
++ * playlists' pictures and {@link MusicCoverPainter} for what is drawn where there is neither.
 + */
 +public final class MusicArt {
 +
@@ -8861,10 +9216,26 @@ index 0000000..9e1a00d
 +        return new CoverDrawable(hues[0], hues[1], initials(name), 0, true);
 +    }
 +
-+    /** Shows a song's artwork when it has one, otherwise a drawn cover of its own. */
-+    public static void setTrackCover(BackupImageView view, MusicLibrary.Track track, MessageObject messageObject, int sizeDp, int radiusDp) {
++    /** Shows a playlist: its profile picture, or else the cover made of its emoji and colours. */
++    static void setPlaylistCover(BackupImageView view, int account, MusicLibrary.Playlist playlist, int sizeDp, int radiusDp) {
 +        view.setRoundRadius(dp(radiusDp));
-+        MusicCovers.show(view, track, messageObject, sizeDp);
++        final MusicPhoto photo = MusicPhoto.of(account, playlist);
++        if (photo != null) {
++            photo.show(view, sizeDp, radiusDp);
++        } else {
++            view.setImageDrawable(playlistCover(playlist, dp(radiusDp)));
++        }
++    }
++
++    /**
++     * Shows a song's artwork when it has one. Otherwise the picture of the playlist it is shown in, or a drawn cover of
++     * its own.
++     *
++     * @param playlist  null outside of a playlist
++     */
++    static void setTrackCover(BackupImageView view, MusicLibrary.Track track, MessageObject messageObject, MusicLibrary.Playlist playlist, int sizeDp, int radiusDp) {
++        view.setRoundRadius(dp(radiusDp));
++        MusicCovers.show(view, track, messageObject, playlist, sizeDp, radiusDp);
 +    }
 +
 +    /**
@@ -9387,7 +9758,7 @@ index 0000000..72494ae
 +}
 diff --git a/TMessagesProj/src/main/java/org/telegram/ui/Music/MusicCollectionActivity.java b/TMessagesProj/src/main/java/org/telegram/ui/Music/MusicCollectionActivity.java
 new file mode 100644
-index 0000000..f299e0f
+index 0000000..e7d7725
 --- /dev/null
 +++ b/TMessagesProj/src/main/java/org/telegram/ui/Music/MusicCollectionActivity.java
 @@ -0,0 +1,325 @@
@@ -9561,7 +9932,7 @@ index 0000000..f299e0f
 +            if (index < 0 || index >= tracks.size()) {
 +                return false;
 +            }
-+            MusicNewPlaylist.pickPlaylist(this, Collections.singletonList(tracks.get(index)));
++            MusicPlaylistPicker.show(this, Collections.singletonList(tracks.get(index)));
 +            return true;
 +        });
 +        contentView.addView(listView, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.MATCH_PARENT));
@@ -9642,7 +10013,7 @@ index 0000000..f299e0f
 +            final String sub = artistName != null
 +                ? (TextUtils.isEmpty(track.album) ? MusicFormat.time(track.duration) : track.album)
 +                : MusicFormat.time(track.duration);
-+            cell.set(track, library.getMessageObject(track), sub, 0, position < tracks.size());
++            cell.set(track, library.getMessageObject(track), null, sub, 0, position < tracks.size());
 +            cell.setCurrent(track == player.currentTrack(), player.isPlaying());
 +        }
 +    }
@@ -9708,7 +10079,7 @@ index 0000000..f299e0f
 +                cover.setRoundRadius(dp(20));
 +                final List<MusicLibrary.Track> list = tracks;
 +                if (!list.isEmpty()) {
-+                    MusicArt.setTrackCover(cover, list.get(0), library.getMessageObject(list.get(0)), 132, 20);
++                    MusicArt.setTrackCover(cover, list.get(0), library.getMessageObject(list.get(0)), null, 132, 20);
 +                }
 +            }
 +            titleView.setText(title);
@@ -10095,10 +10466,10 @@ index 0000000..75c36b9
 +}
 diff --git a/TMessagesProj/src/main/java/org/telegram/ui/Music/MusicCovers.java b/TMessagesProj/src/main/java/org/telegram/ui/Music/MusicCovers.java
 new file mode 100644
-index 0000000..851e8ae
+index 0000000..8000d8b
 --- /dev/null
 +++ b/TMessagesProj/src/main/java/org/telegram/ui/Music/MusicCovers.java
-@@ -0,0 +1,177 @@
+@@ -0,0 +1,190 @@
 +/*
 + * Music tab concept for Telegram for Android.
 + * It is licensed under GNU GPL v. 2 or later, like the rest of the app.
@@ -10119,6 +10490,7 @@ index 0000000..851e8ae
 +import org.telegram.messenger.ImageLoader;
 +import org.telegram.messenger.ImageLocation;
 +import org.telegram.messenger.MessageObject;
++import org.telegram.messenger.UserConfig;
 +import org.telegram.messenger.Utilities;
 +import org.telegram.messenger.music.MusicLibrary;
 +import org.telegram.tgnet.TLRPC;
@@ -10128,8 +10500,9 @@ index 0000000..851e8ae
 +import java.util.HashSet;
 +
 +/**
-+ * Finds songs' pictures for rows and cards: the artwork that came with the song, the one inside its file, or a drawn
-+ * cover of its own. A channel's logo stamped on all its songs is no artwork: see {@link MusicLibrary#hasStamp}.
++ * Finds songs' pictures for rows and cards: the artwork that came with the song, the one inside its file, the picture of
++ * the playlist it is shown in, or a drawn cover of its own. A channel's logo stamped on all its songs is no artwork: see
++ * {@link MusicLibrary#hasStamp}.
 + */
 +final class MusicCovers {
 +
@@ -10162,12 +10535,13 @@ index 0000000..851e8ae
 +    private MusicCovers() {
 +    }
 +
-+    static void show(BackupImageView view, MusicLibrary.Track track, MessageObject messageObject, int sizeDp) {
++    static void show(BackupImageView view, MusicLibrary.Track track, MessageObject messageObject, MusicLibrary.Playlist playlist, int sizeDp, int radiusDp) {
 +        final String key = track == null ? null : track.key;
 +        // Rows are reused: a picture that arrives late must find the song it belongs to still there.
 +        view.setTag(key);
-+        if (messageObject != null && MusicLibrary.getInstance(messageObject.currentAccount).hasStamp(messageObject)) {
-+            view.setImageBitmap(drawn(track, dp(sizeDp)));
++        final int account = messageObject == null ? UserConfig.selectedAccount : messageObject.currentAccount;
++        if (messageObject != null && MusicLibrary.getInstance(account).hasStamp(messageObject)) {
++            showInstead(view, account, track, playlist, sizeDp, radiusDp);
 +            return;
 +        }
 +        final Bitmap own = messageObject != null && messageObject.audioCover != null ? messageObject.audioCover : key == null ? null : embedded.get(key);
@@ -10183,9 +10557,19 @@ index 0000000..851e8ae
 +            view.setImage(ImageLocation.getForDocument(thumb, document), sizeDp + "_" + sizeDp, until, messageObject);
 +            return;
 +        }
-+        view.setImageBitmap(drawn(track, dp(sizeDp)));
++        showInstead(view, account, track, playlist, sizeDp, radiusDp);
 +        if (key != null && track.path == null && messageObject != null) {
 +            lookIntoFile(view, key, messageObject);
++        }
++    }
++
++    /** What a song without artwork shows: its playlist's profile picture, or a cover drawn for the song. */
++    private static void showInstead(BackupImageView view, int account, MusicLibrary.Track track, MusicLibrary.Playlist playlist, int sizeDp, int radiusDp) {
++        final MusicPhoto photo = MusicPhoto.of(account, playlist);
++        if (photo != null) {
++            photo.show(view, sizeDp, radiusDp);
++        } else {
++            view.setImageBitmap(drawn(track, dp(sizeDp)));
 +        }
 +    }
 +
@@ -10276,12 +10660,784 @@ index 0000000..851e8ae
 +        return null;
 +    }
 +}
+diff --git a/TMessagesProj/src/main/java/org/telegram/ui/Music/MusicEditPlaylistActivity.java b/TMessagesProj/src/main/java/org/telegram/ui/Music/MusicEditPlaylistActivity.java
+new file mode 100644
+index 0000000..647fdd1
+--- /dev/null
++++ b/TMessagesProj/src/main/java/org/telegram/ui/Music/MusicEditPlaylistActivity.java
+@@ -0,0 +1,766 @@
++/*
++ * Music tab concept for Telegram for Android.
++ * It is licensed under GNU GPL v. 2 or later, like the rest of the app.
++ */
++
++package org.telegram.ui.Music;
++
++import static org.telegram.messenger.AndroidUtilities.dp;
++import static org.telegram.messenger.LocaleController.getString;
++
++import android.app.Dialog;
++import android.content.Context;
++import android.content.Intent;
++import android.graphics.drawable.GradientDrawable;
++import android.graphics.drawable.InsetDrawable;
++import android.text.TextUtils;
++import android.util.TypedValue;
++import android.view.Gravity;
++import android.view.View;
++import android.view.ViewGroup;
++import android.widget.FrameLayout;
++import android.widget.HorizontalScrollView;
++import android.widget.LinearLayout;
++import android.widget.TextView;
++
++import org.telegram.messenger.AndroidUtilities;
++import org.telegram.messenger.FileLoader;
++import org.telegram.messenger.ImageLocation;
++import org.telegram.messenger.LocaleController;
++import org.telegram.messenger.NotificationCenter;
++import org.telegram.messenger.R;
++import org.telegram.messenger.music.MusicCloud;
++import org.telegram.messenger.music.MusicLibrary;
++import org.telegram.tgnet.TLRPC;
++import org.telegram.ui.ActionBar.ActionBar;
++import org.telegram.ui.ActionBar.AlertDialog;
++import org.telegram.ui.ActionBar.BaseFragment;
++import org.telegram.ui.ActionBar.SimpleActionBarDoneButton;
++import org.telegram.ui.ActionBar.Theme;
++import org.telegram.ui.Cells.EditTextCell;
++import org.telegram.ui.Cells.HeaderCell;
++import org.telegram.ui.Cells.ShadowSectionCell;
++import org.telegram.ui.Cells.TextInfoPrivacyCell;
++import org.telegram.ui.Components.BackupImageView;
++import org.telegram.ui.Components.BulletinFactory;
++import org.telegram.ui.Components.ImageUpdater;
++import org.telegram.ui.Components.LayoutHelper;
++import org.telegram.ui.Components.RadialProgressView;
++import org.telegram.ui.Components.RecyclerListView;
++import org.telegram.ui.Components.ScaleStateListAnimator;
++import org.telegram.ui.Components.SectionsScrollView;
++
++import java.io.File;
++import java.util.ArrayList;
++import java.util.Collections;
++import java.util.List;
++
++/**
++ * A playlist's picture and name, for a new playlist or one there is. A playlist on this phone has a picture of its own.
++ * A shared playlist and its group are one, so here it is the group's photo and name that change, with Telegram's own
++ * photo chooser and the group's rules about who may. Without a picture a playlist shows an emoji on a colour.
++ */
++public class MusicEditPlaylistActivity extends BaseFragment implements ImageUpdater.ImageUpdaterDelegate, MusicLibrary.Listener, MusicCloud.Listener, NotificationCenter.NotificationCenterDelegate {
++
++    private static final int DONE = 1;
++    private static final int PICTURE_DP = 132;
++    private static final int RADIUS_DP = 30;
++    /** A group's name can have 128 characters, and the emoji goes in front of it. */
++    private static final int NAME_LENGTH = 100;
++    /** How long a photo may take from the last byte sent to the group having it. */
++    private static final long PHOTO_WAIT = 15_000;
++
++    /** Null for a new playlist. */
++    private final String playlistId;
++    /** What goes into a new playlist, or null. */
++    private final List<MusicLibrary.Track> tracks;
++    private MusicLibrary library;
++    private MusicCloud cloud;
++    private MusicLibrary.Playlist playlist;
++
++    private ImageUpdater imageUpdater;
++    /** The chooser uploads what is chosen: it goes to the playlist's group. */
++    private boolean forGroup;
++    /** A new playlist's picture until there is a playlist to give it to. */
++    private File chosen;
++    /** The group's next photo: on its way, or there already ({@link #arrived}) but still shown from this phone. */
++    private TLRPC.FileLocation sending;
++    /** The group is to get another photo or none, and hasn't yet. */
++    private boolean changing;
++    /** Telegram was asked for that. It is done when the group's photo isn't {@link #knownPhotoId} any more. */
++    private boolean asked;
++    private long knownPhotoId;
++    private boolean arrived;
++
++    private String emoji;
++    private int hue1;
++    private int hue2;
++    private boolean lookChanged;
++
++    private SectionsScrollView scrollView;
++    private SimpleActionBarDoneButton doneButton;
++    private FrameLayout picture;
++    private BackupImageView cover;
++    private View progress;
++    private TextView setPhoto;
++    private TextView removePhoto;
++    private EditTextCell name;
++    private LinearLayout look;
++    private View colors;
++    private TextInfoPrivacyCell hint;
++    private final ArrayList<TextView> emojiViews = new ArrayList<>();
++    private final ArrayList<View> colorViews = new ArrayList<>();
++
++    private MusicEditPlaylistActivity(String playlistId, List<MusicLibrary.Track> tracks) {
++        this.playlistId = playlistId;
++        this.tracks = tracks;
++    }
++
++    /** A new playlist, with these songs in it unless null. */
++    static MusicEditPlaylistActivity forNew(List<MusicLibrary.Track> tracks) {
++        return new MusicEditPlaylistActivity(null, tracks);
++    }
++
++    static MusicEditPlaylistActivity of(MusicLibrary.Playlist playlist) {
++        return new MusicEditPlaylistActivity(playlist.id, null);
++    }
++
++    @Override
++    public boolean onFragmentCreate() {
++        library = MusicLibrary.getInstance(currentAccount);
++        cloud = MusicCloud.getInstance(currentAccount);
++        if (playlistId != null) {
++            playlist = library.getPlaylist(playlistId);
++            if (playlist == null) {
++                return false;
++            }
++            emoji = playlist.emoji;
++            hue1 = playlist.hue1;
++            hue2 = playlist.hue2;
++        } else {
++            hue1 = freshHue();
++            hue2 = hue1 + 60;
++        }
++        if (TextUtils.isEmpty(emoji)) {
++            emoji = MusicLibrary.PLAYLIST_EMOJI[0];
++        }
++        makeImageUpdater();
++        library.addListener(this);
++        cloud.addListener(this);
++        getNotificationCenter().addObserver(this, NotificationCenter.fileUploadFailed);
++        return super.onFragmentCreate();
++    }
++
++    @Override
++    public void onFragmentDestroy() {
++        super.onFragmentDestroy();
++        library.removeListener(this);
++        cloud.removeListener(this);
++        getNotificationCenter().removeObserver(this, NotificationCenter.fileUploadFailed);
++        AndroidUtilities.cancelRunOnUIThread(giveUpPhoto);
++        clearImageUpdater();
++    }
++
++    /** The colour that fewest playlists have, so a new one can be told apart at a glance. */
++    private int freshHue() {
++        int best = 0;
++        int fewest = Integer.MAX_VALUE;
++        for (int hue : MusicLibrary.PLAYLIST_HUES) {
++            int used = 0;
++            for (MusicLibrary.Playlist p : library.getPlaylists()) {
++                if (p.hue1 == hue) {
++                    used++;
++                }
++            }
++            if (used < fewest) {
++                fewest = used;
++                best = hue;
++            }
++        }
++        return best;
++    }
++
++    // ------------------------------------------------------------------ view
++
++    @Override
++    protected boolean useSimpleActionBar() {
++        return true;
++    }
++
++    @Override
++    public boolean isSupportEdgeToEdge() {
++        return true;
++    }
++
++    @Override
++    protected SectionsScrollView getScrollViewForSimpleGlass() {
++        return scrollView;
++    }
++
++    @Override
++    public View createView(Context context) {
++        setHasOwnBackground(true);
++        simpleActionBar.setBackButtonImage(R.drawable.ic_ab_back);
++        simpleActionBar.setTitle(getString(playlistId == null ? R.string.MusicTabNewPlaylist : R.string.MusicTabEditPlaylist));
++        simpleActionBar.setActionBarMenuOnItemClick(new ActionBar.ActionBarMenuOnItemClick() {
++            @Override
++            public void onItemClick(int id) {
++                if (id == DONE) {
++                    done();
++                } else if (id == -1 && onBackPressed(true)) {
++                    finishFragment();
++                }
++            }
++        });
++        doneButton = simpleActionBar.createDoneButton(DONE, getString(playlistId == null ? R.string.Create : R.string.Save));
++
++        final LinearLayout content = new SectionsScrollView.SectionsLinearLayout(context);
++        content.setOrientation(LinearLayout.VERTICAL);
++        scrollView = new SectionsScrollView(context, content, resourceProvider);
++        scrollView.setDrawBackground(true);
++        scrollView.addView(content, new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
++
++        content.addView(createPicture(context), LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
++
++        name = new EditTextCell(context, getString(R.string.MusicTabPlaylistName), false, false, NAME_LENGTH, resourceProvider) {
++            @Override
++            protected void onTextChanged(CharSequence newText) {
++                updateDone(true);
++            }
++        };
++        name.setShowLimitWhenNear(20);
++        name.hideKeyboardOnEnter();
++        if (playlist != null) {
++            name.setText(playlist.title);
++        }
++        content.addView(name, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
++
++        look = createLook(context);
++        content.addView(look, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
++
++        hint = new TextInfoPrivacyCell(context, 12, resourceProvider);
++        content.addView(hint, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
++
++        final FrameLayout root = new FrameLayout(context);
++        root.addView(scrollView, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.MATCH_PARENT));
++        fragmentView = root;
++
++        if (arrived) {
++            // Its file is the group's now.
++            sending = null;
++        }
++        applyColors();
++        update();
++        updateDone(false);
++        return fragmentView;
++    }
++
++    /** The picture, and under it what can be done with it. */
++    private View createPicture(Context context) {
++        final FrameLayout header = new FrameLayout(context);
++        header.setTag(RecyclerListView.TAG_NOT_SECTION);
++
++        picture = new FrameLayout(context);
++        picture.setOnClickListener(v -> choosePhoto());
++        ScaleStateListAnimator.apply(picture, 0.03f, 1.2f);
++        cover = new BackupImageView(context);
++        cover.setRoundRadius(dp(RADIUS_DP));
++        picture.addView(cover, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.MATCH_PARENT));
++
++        final RadialProgressView spinner = new RadialProgressView(context, resourceProvider);
++        spinner.setSize(dp(36));
++        spinner.setProgressColor(0xFFFFFFFF);
++        spinner.setBackground(Theme.createRoundRectDrawable(dp(RADIUS_DP), 0x55000000));
++        spinner.setVisibility(View.GONE);
++        picture.addView(progress = spinner, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.MATCH_PARENT));
++        header.addView(picture, LayoutHelper.createFrame(PICTURE_DP, PICTURE_DP, Gravity.TOP | Gravity.CENTER_HORIZONTAL, 0, 8, 0, 0));
++
++        final LinearLayout buttons = new LinearLayout(context);
++        setPhoto = createButton(context);
++        setPhoto.setOnClickListener(v -> choosePhoto());
++        removePhoto = createButton(context);
++        removePhoto.setText(getString(R.string.MusicTabRemovePhoto));
++        removePhoto.setOnClickListener(v -> askToRemovePhoto());
++        buttons.addView(setPhoto, LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, 48));
++        buttons.addView(removePhoto, LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, 48, 8, 0, 0, 0));
++        header.addView(buttons, LayoutHelper.createFrame(LayoutHelper.WRAP_CONTENT, 48, Gravity.TOP | Gravity.CENTER_HORIZONTAL, 0, 8 + PICTURE_DP + 6, 0, 6));
++        return header;
++    }
++
++    /** It looks 34 dp tall and takes touches on 48. */
++    private TextView createButton(Context context) {
++        final TextView button = new TextView(context);
++        button.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 14);
++        button.setTypeface(AndroidUtilities.bold());
++        button.setSingleLine(true);
++        button.setGravity(Gravity.CENTER);
++        return button;
++    }
++
++    /** What a playlist without a picture shows: an emoji on a colour. */
++    private LinearLayout createLook(Context context) {
++        final LinearLayout layout = new LinearLayout(context);
++        layout.setOrientation(LinearLayout.VERTICAL);
++        layout.addView(new ShadowSectionCell(context, 12, resourceProvider), LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
++
++        final HeaderCell header = new HeaderCell(context, resourceProvider);
++        header.setText(getString(R.string.MusicTabCover));
++        layout.addView(header, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
++
++        final ArrayList<String> choice = new ArrayList<>();
++        Collections.addAll(choice, MusicLibrary.PLAYLIST_EMOJI);
++        boolean listed = false;
++        for (String one : choice) {
++            listed |= sameEmoji(one, emoji);
++        }
++        if (!listed) {
++            // A group's name can start with any.
++            choice.add(0, emoji);
++        }
++        emojiViews.clear();
++        final LinearLayout emojiRow = new LinearLayout(context);
++        emojiRow.setPadding(dp(14), 0, dp(10), 0);
++        for (String one : choice) {
++            final TextView view = new TextView(context);
++            view.setText(one);
++            view.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 24);
++            view.setGravity(Gravity.CENTER);
++            view.setContentDescription(one);
++            view.setOnClickListener(v -> {
++                emoji = one;
++                lookChanged = true;
++                update();
++            });
++            emojiViews.add(view);
++            emojiRow.addView(view, LayoutHelper.createLinear(44, 44, 0, 0, 4, 0));
++        }
++        layout.addView(scrolling(context, emojiRow), LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, 44, 0, 2, 0, 8));
++
++        colorViews.clear();
++        final LinearLayout colorRow = new LinearLayout(context);
++        colorRow.setPadding(dp(14), 0, dp(10), 0);
++        for (int i = 0; i < MusicLibrary.PLAYLIST_HUES.length; i++) {
++            final int hue = MusicLibrary.PLAYLIST_HUES[i];
++            final FrameLayout frame = new FrameLayout(context);
++            final View dot = new View(context);
++            dot.setBackground(new MusicArt.CoverDrawable(hue, hue + 60, null, 0, true));
++            frame.addView(dot, LayoutHelper.createFrame(28, 28, Gravity.CENTER));
++            frame.setContentDescription(LocaleController.formatString(R.string.MusicTabColorN, i + 1));
++            frame.setOnClickListener(v -> {
++                hue1 = hue;
++                hue2 = hue + 60;
++                lookChanged = true;
++                update();
++            });
++            colorViews.add(frame);
++            colorRow.addView(frame, LayoutHelper.createLinear(44, 44, 0, 0, 4, 0));
++        }
++        layout.addView(colors = scrolling(context, colorRow), LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, 44, 0, 0, 0, 10));
++        return layout;
++    }
++
++    private static View scrolling(Context context, View row) {
++        final HorizontalScrollView scroll = new HorizontalScrollView(context);
++        scroll.setHorizontalScrollBarEnabled(false);
++        scroll.addView(row);
++        return scroll;
++    }
++
++    /** The same emoji may come with or without the mark that asks for its coloured form. */
++    private static boolean sameEmoji(String a, String b) {
++        return a.replace("\uFE0F", "").equals(b.replace("\uFE0F", ""));
++    }
++
++    private void applyColors() {
++        final int white = getThemedColor(Theme.key_windowBackgroundWhite);
++        final int pressed = Theme.blendOver(white, getThemedColor(Theme.key_listSelector));
++        for (TextView button : new TextView[]{setPhoto, removePhoto}) {
++            button.setBackground(new InsetDrawable(Theme.createSimpleSelectorRoundRectDrawable(dp(17), white, pressed), 0, dp(7), 0, dp(7)));
++            button.setPadding(dp(16), 0, dp(16), 0);
++        }
++        setPhoto.setTextColor(getThemedColor(Theme.key_windowBackgroundWhiteBlueText4));
++        removePhoto.setTextColor(getThemedColor(Theme.key_text_RedRegular));
++        for (TextView view : emojiViews) {
++            // The default colour is partly see-through, and emoji would be too.
++            view.setTextColor(getThemedColor(Theme.key_windowBackgroundWhiteBlackText));
++        }
++    }
++
++    @Override
++    public void onThemeColorsChanged() {
++        super.onThemeColorsChanged();
++        if (setPhoto != null) {
++            applyColors();
++            update();
++        }
++    }
++
++    // ------------------------------------------------------------------ state
++
++    private boolean hasPhoto() {
++        return sending != null || chosen != null || playlist != null && library.pictureKind(playlist) != MusicLibrary.PICTURE_COVER;
++    }
++
++    private void update() {
++        if (cover == null) {
++            return;
++        }
++        final boolean hasPhoto = hasPhoto();
++        final MusicArt.CoverDrawable plain = new MusicArt.CoverDrawable(hue1, hue2, hasPhoto ? null : emoji, dp(RADIUS_DP));
++        final String filter = PICTURE_DP + "_" + PICTURE_DP;
++        if (sending != null) {
++            cover.setImage(ImageLocation.getForLocal(sending), filter, plain, null);
++        } else if (chosen != null) {
++            cover.setImage(ImageLocation.getForPath(chosen.getPath()), filter, plain, null);
++        } else {
++            final MusicPhoto photo = MusicPhoto.of(currentAccount, playlist);
++            if (photo != null) {
++                photo.show(cover, PICTURE_DP, RADIUS_DP);
++            } else {
++                cover.setImageDrawable(plain);
++            }
++        }
++        final String action = getString(hasPhoto ? R.string.MusicTabSetNewPhoto : R.string.MusicTabSetPhoto);
++        setPhoto.setText(action);
++        picture.setContentDescription(getString(R.string.AccDescrProfilePicture) + ", " + action);
++        removePhoto.setVisibility(hasPhoto && !changing ? View.VISIBLE : View.GONE);
++        setPhoto.setVisibility(changing ? View.INVISIBLE : View.VISIBLE);
++
++        // With a picture, the emoji and the colour show nowhere.
++        look.setVisibility(hasPhoto ? View.GONE : View.VISIBLE);
++        colors.setVisibility(playlist == null || cloud.canColor(playlist) ? View.VISIBLE : View.GONE);
++        final int tint = Theme.multAlpha(getThemedColor(Theme.key_featuredStickers_addButton), 0.18f);
++        for (TextView view : emojiViews) {
++            final boolean selected = sameEmoji(view.getText().toString(), emoji);
++            view.setSelected(selected);
++            view.setBackground(selected ? Theme.createRoundRectDrawable(dp(14), tint) : null);
++        }
++        for (int i = 0; i < colorViews.size(); i++) {
++            final boolean selected = MusicLibrary.PLAYLIST_HUES[i] == hue1;
++            colorViews.get(i).setSelected(selected);
++            colorViews.get(i).setBackground(selected ? ring(hue1) : null);
++        }
++        final String songs = getString(R.string.MusicTabPhotoHint);
++        hint.setText(playlist == null ? (hasPhoto ? songs + " " : "") + getString(R.string.MusicTabNewPlaylistHint)
++            : playlist.isShared() ? getString(R.string.MusicTabSharedPhotoHint) + " " + songs : songs);
++        updateDone(true);
++    }
++
++    /** There is always a playlist to create; to save, only once something has changed. A photo is set at once. */
++    private void updateDone(boolean animated) {
++        doneButton.setActive(playlistId == null || hasChanges(), animated);
++    }
++
++    private static InsetDrawable ring(int hue) {
++        final GradientDrawable ring = new GradientDrawable();
++        ring.setShape(GradientDrawable.OVAL);
++        ring.setStroke(dp(2), MusicArt.hsl(hue, 0.62f, 0.56f));
++        return new InsetDrawable(ring, dp(3));
++    }
++
++    private String title() {
++        return name == null ? "" : name.getText().toString().trim();
++    }
++
++    private boolean hasChanges() {
++        return playlist != null && (!title().equals(playlist.title)
++            || lookChanged && !hasPhoto() && (!sameEmoji(emoji, playlist.emoji == null ? "" : playlist.emoji) || hue1 != playlist.hue1));
++    }
++
++    private void done() {
++        if (doneButton.isLoading()) {
++            return;
++        }
++        final String title = title();
++        if (playlistId == null) {
++            create(title);
++        } else if (title.isEmpty()) {
++            AndroidUtilities.shakeViewSpring(name, 6);
++            name.editText.requestFocus();
++        } else if (mayEdit()) {
++            if (hasChanges()) {
++                cloud.edit(playlist, title, emoji, hue1, hue2);
++            }
++            finishFragment();
++        }
++    }
++
++    private void create(String title) {
++        AndroidUtilities.hideKeyboard(name.editText);
++        final MusicLibrary.Playlist p = library.createPlaylist(title.isEmpty() ? getString(R.string.MusicTabUntitled) : title, emoji, hue1, hue2);
++        if (tracks != null && !tracks.isEmpty()) {
++            library.addToPlaylist(p, tracks, MusicLibrary.ME);
++        }
++        final Runnable open = () -> presentFragment(MusicPlaylistActivity.of(p.id, false), true);
++        if (chosen == null) {
++            open.run();
++        } else {
++            doneButton.setLoading(true, true);
++            library.setPhoto(p, chosen, open);
++        }
++    }
++
++    /** The group's admins can take the right away at any time. */
++    private boolean mayEdit() {
++        if (playlist == null || cloud.canEdit(playlist)) {
++            return true;
++        }
++        BulletinFactory.of(this).createSimpleBulletin(R.raw.info, getString(R.string.MusicTabOnlyAdminsEdit), MusicPlaylistActivity.MESSAGE_LINES).show();
++        return false;
++    }
++
++    @Override
++    public boolean onBackPressed(boolean invoked) {
++        if (!super.onBackPressed(invoked)) {
++            return false;
++        }
++        if (!hasChanges()) {
++            return true;
++        }
++        if (invoked) {
++            showDialog(new AlertDialog.Builder(getParentActivity(), resourceProvider)
++                .setTitle(getString(R.string.UnsavedChanges))
++                .setMessage(getString(R.string.MusicTabUnsavedText))
++                .setPositiveButton(getString(R.string.Save), (dialog, which) -> done())
++                .setNegativeButton(getString(R.string.PassportDiscard), (dialog, which) -> finishFragment())
++                .create());
++        }
++        return false;
++    }
++
++    /** A swipe would drop what was typed without a word. */
++    @Override
++    public boolean canBeginSlide() {
++        return !hasChanges() && super.canBeginSlide();
++    }
++
++    private void closeScreen() {
++        if (isLastFragment()) {
++            finishFragment();
++        } else {
++            removeSelfFromStack();
++        }
++    }
++
++    @Override
++    public void onMusicLibraryChanged() {
++        if (playlistId == null) {
++            return;
++        }
++        playlist = library.getPlaylist(playlistId);
++        if (playlist == null) {
++            closeScreen();
++            return;
++        }
++        if (playlist.isShared() != forGroup) {
++            // Shared to a group a moment ago, while this screen was open.
++            clearImageUpdater();
++            makeImageUpdater();
++        }
++        update();
++    }
++
++    /** The group got another photo or lost it, here or in its chat. */
++    @Override
++    public void onSessionChanged(MusicLibrary.Playlist p) {
++        if (playlist == null || p != playlist) {
++            return;
++        }
++        final long photoId = groupPhotoId();
++        if (asked && photoId != knownPhotoId) {
++            knownPhotoId = photoId;
++            if (arrived) {
++                // Another one after that.
++                sending = null;
++            }
++            arrived = true;
++            setChanging(false);
++        } else {
++            update();
++        }
++    }
++
++    // ------------------------------------------------------------------ picture
++
++    private void makeImageUpdater() {
++        forGroup = playlist != null && playlist.isShared();
++        // A group's photo can be a video or an emoji that moves; a playlist's own is a still picture.
++        imageUpdater = new ImageUpdater(forGroup, forGroup ? ImageUpdater.FOR_TYPE_GROUP : ImageUpdater.FOR_TYPE_PLAYLIST, forGroup);
++        imageUpdater.setUploadAfterSelect(forGroup);
++        imageUpdater.parentFragment = this;
++        imageUpdater.setDelegate(this);
++    }
++
++    /** A photo on its way to the group still arrives there. */
++    private void clearImageUpdater() {
++        imageUpdater.clear();
++        if (!forGroup) {
++            imageUpdater.parentFragment = null;
++            imageUpdater.setDelegate(null);
++        }
++    }
++
++    private void choosePhoto() {
++        if (changing || doneButton.isLoading() || !mayEdit()) {
++            return;
++        }
++        AndroidUtilities.hideKeyboard(name.editText);
++        imageUpdater.openMenu(hasPhoto(), null, null, ImageUpdater.TYPE_DEFAULT);
++    }
++
++    private void askToRemovePhoto() {
++        if (!mayEdit()) {
++            return;
++        }
++        if (playlist == null) {
++            chosen = null;
++            update();
++            return;
++        }
++        final AlertDialog dialog = new AlertDialog.Builder(getParentActivity(), resourceProvider)
++            .setTitle(getString(R.string.MusicTabRemovePhoto))
++            .setMessage(getString(playlist.isShared() ? R.string.AreYouSureDeletePhotoEveryone : R.string.AreYouSureDeletePhoto))
++            .setPositiveButton(getString(R.string.Remove), (d, which) -> {
++                if (playlist == null || !mayEdit()) {
++                    return;
++                }
++                sending = null;
++                if (playlist.isShared()) {
++                    if (groupPhotoId() != 0) {
++                        setChanging(true);
++                        waitForAnswer();
++                    }
++                    cloud.removePhoto(playlist);
++                } else {
++                    library.setPhoto(playlist, null, null);
++                }
++            })
++            .setNegativeButton(getString(R.string.Cancel), null)
++            .create();
++        showDialog(dialog);
++        dialog.redPositive();
++    }
++
++    @Override
++    public void didUploadPhoto(TLRPC.InputFile photo, TLRPC.InputFile video, double videoStartTimestamp, String videoPath, TLRPC.PhotoSize bigSize, TLRPC.PhotoSize smallSize, boolean isVideo, TLRPC.VideoSize emojiMarkup) {
++        AndroidUtilities.runOnUIThread(() -> {
++            if (playlistId != null && playlist == null) {
++                return;
++            }
++            if (!forGroup) {
++                final File file = FileLoader.getInstance(currentAccount).getPathToAttach(bigSize, true);
++                if (playlist == null) {
++                    chosen = file;
++                    update();
++                } else {
++                    library.setPhoto(playlist, file, null);
++                }
++            } else if (photo != null || video != null || emojiMarkup != null) {
++                waitForAnswer();
++                getMessagesController().changeChatAvatar(playlist.chatId, null, photo, video, emojiMarkup, videoStartTimestamp, videoPath, smallSize.location, bigSize.location, null);
++            } else {
++                sending = bigSize.location;
++                arrived = false;
++                asked = false;
++                setChanging(true);
++            }
++        });
++    }
++
++    private long groupPhotoId() {
++        final TLRPC.Chat chat = cloud.getChat(playlist);
++        return chat == null || chat.photo == null ? 0 : chat.photo.photo_id;
++    }
++
++    private void setChanging(boolean changing) {
++        this.changing = changing;
++        AndroidUtilities.cancelRunOnUIThread(giveUpPhoto);
++        AndroidUtilities.updateViewVisibilityAnimated(progress, changing, 1f, true);
++        update();
++    }
++
++    /** Telegram's own code says nothing when a photo fails, so this screen looks for itself. */
++    private void waitForAnswer() {
++        knownPhotoId = groupPhotoId();
++        asked = true;
++        AndroidUtilities.runOnUIThread(giveUpPhoto, PHOTO_WAIT);
++    }
++
++    /** What Telegram was asked for can still come: it holds its answer back when a photo changes too often. */
++    private final Runnable giveUpPhoto = () -> {
++        // Did it come without a notice?
++        onSessionChanged(playlist);
++        if (!changing) {
++            return;
++        }
++        sending = null;
++        setChanging(false);
++        if (BulletinFactory.canShowBulletin(this)) {
++            BulletinFactory.of(this).createSimpleBulletin(R.raw.error, getString(asked ? R.string.MusicTabPhotoNoAnswer : R.string.MusicTabPhotoFailed), MusicPlaylistActivity.MESSAGE_LINES).show();
++        }
++    };
++
++    @Override
++    public void didReceivedNotification(int id, int account, Object... args) {
++        if (id == NotificationCenter.fileUploadFailed) {
++            // Once the photo chooser has heard of it too: was it its photo?
++            AndroidUtilities.runOnUIThread(() -> {
++                if (!asked && !imageUpdater.isUploadingImage()) {
++                    giveUpPhoto.run();
++                }
++            });
++        }
++    }
++
++    @Override
++    public String getInitialSearchString() {
++        return title();
++    }
++
++    // ------------------------------------------------------------------ what the photo chooser needs
++
++    @Override
++    public void onResume() {
++        super.onResume();
++        AndroidUtilities.requestAdjustResize(getParentActivity(), classGuid);
++        imageUpdater.onResume();
++        update();
++    }
++
++    @Override
++    public void onPause() {
++        super.onPause();
++        imageUpdater.onPause();
++    }
++
++    @Override
++    public void onTransitionAnimationEnd(boolean isOpen, boolean backward) {
++        super.onTransitionAnimationEnd(isOpen, backward);
++        if (isOpen && !backward && playlistId == null && name != null) {
++            name.editText.requestFocus();
++            AndroidUtilities.showKeyboard(name.editText);
++        }
++    }
++
++    @Override
++    public void dismissCurrentDialog() {
++        if (!imageUpdater.dismissCurrentDialog(visibleDialog)) {
++            super.dismissCurrentDialog();
++        }
++    }
++
++    @Override
++    public boolean dismissDialogOnPause(Dialog dialog) {
++        return imageUpdater.dismissDialogOnPause(dialog) && super.dismissDialogOnPause(dialog);
++    }
++
++    @Override
++    public void onRequestPermissionsResultFragment(int requestCode, String[] permissions, int[] grantResults) {
++        imageUpdater.onRequestPermissionsResultFragment(requestCode, permissions, grantResults);
++    }
++
++    @Override
++    public void onActivityResultFragment(int requestCode, int resultCode, Intent data) {
++        imageUpdater.onActivityResult(requestCode, resultCode, data);
++    }
++}
 diff --git a/TMessagesProj/src/main/java/org/telegram/ui/Music/MusicFormat.java b/TMessagesProj/src/main/java/org/telegram/ui/Music/MusicFormat.java
 new file mode 100644
-index 0000000..20a83b0
+index 0000000..b8d0153
 --- /dev/null
 +++ b/TMessagesProj/src/main/java/org/telegram/ui/Music/MusicFormat.java
-@@ -0,0 +1,94 @@
+@@ -0,0 +1,107 @@
 +/*
 + * Music tab concept for Telegram for Android.
 + * It is licensed under GNU GPL v. 2 or later, like the rest of the app.
@@ -10363,6 +11519,19 @@ index 0000000..20a83b0
 +            return artist;
 +        }
 +        return LocaleController.formatString(R.string.MusicTabAddedBy, artist, name(addedBy));
++    }
++
++    /** "12 songs, 41 min, 4 members". */
++    static CharSequence playlistLine(MusicLibrary library, MusicLibrary.Playlist p) {
++        final List<MusicLibrary.Track> tracks = library.playlistTracks(p);
++        final StringBuilder sb = new StringBuilder(LocaleController.formatPluralString("MusicTabSongsCount", tracks.size()));
++        if (!tracks.isEmpty()) {
++            sb.append(", ").append(MusicLibrary.formatTotal(library.totalDuration(tracks)));
++        }
++        if (p.isShared()) {
++            sb.append(", ").append(LocaleController.formatPluralString("MusicTabMembersCount", p.memberIds.size()));
++        }
++        return sb;
 +    }
 +
 +    static String time(double seconds) {
@@ -10579,12 +11748,12 @@ index 0000000..794457c
 +        }
 +    }
 +}
-diff --git a/TMessagesProj/src/main/java/org/telegram/ui/Music/MusicNewPlaylist.java b/TMessagesProj/src/main/java/org/telegram/ui/Music/MusicNewPlaylist.java
+diff --git a/TMessagesProj/src/main/java/org/telegram/ui/Music/MusicPhoto.java b/TMessagesProj/src/main/java/org/telegram/ui/Music/MusicPhoto.java
 new file mode 100644
-index 0000000..2ef5f4d
+index 0000000..a0060be
 --- /dev/null
-+++ b/TMessagesProj/src/main/java/org/telegram/ui/Music/MusicNewPlaylist.java
-@@ -0,0 +1,209 @@
++++ b/TMessagesProj/src/main/java/org/telegram/ui/Music/MusicPhoto.java
+@@ -0,0 +1,94 @@
 +/*
 + * Music tab concept for Telegram for Android.
 + * It is licensed under GNU GPL v. 2 or later, like the rest of the app.
@@ -10593,213 +11762,98 @@ index 0000000..2ef5f4d
 +package org.telegram.ui.Music;
 +
 +import static org.telegram.messenger.AndroidUtilities.dp;
-+import static org.telegram.messenger.LocaleController.getString;
 +
-+import android.content.Context;
-+import android.text.InputType;
-+import android.text.TextUtils;
-+import android.util.TypedValue;
-+import android.view.Gravity;
-+import android.view.View;
-+import android.widget.FrameLayout;
-+import android.widget.HorizontalScrollView;
-+import android.widget.ImageView;
-+import android.widget.LinearLayout;
-+import android.widget.TextView;
++import android.graphics.Bitmap;
++import android.graphics.drawable.BitmapDrawable;
++import android.graphics.drawable.Drawable;
 +
-+import org.telegram.messenger.AndroidUtilities;
-+import org.telegram.messenger.LocaleController;
-+import org.telegram.messenger.R;
++import org.telegram.messenger.ApplicationLoader;
++import org.telegram.messenger.ImageLocation;
++import org.telegram.messenger.music.MusicCloud;
 +import org.telegram.messenger.music.MusicLibrary;
-+import org.telegram.ui.ActionBar.AlertDialog;
-+import org.telegram.ui.ActionBar.BaseFragment;
-+import org.telegram.ui.ActionBar.BottomSheet;
-+import org.telegram.ui.ActionBar.Theme;
-+import org.telegram.ui.Components.BulletinFactory;
-+import org.telegram.ui.Components.CheckBox2;
-+import org.telegram.ui.Components.EditTextBoldCursor;
-+import org.telegram.ui.Components.LayoutHelper;
++import org.telegram.tgnet.TLRPC;
++import org.telegram.ui.Components.BackupImageView;
 +
-+import java.util.ArrayList;
-+import java.util.List;
++import java.io.File;
 +
-+/** New playlist (name, cover emoji and colours, optional members) and "Add to playlist". */
-+final class MusicNewPlaylist {
++/**
++ * A playlist's profile picture: its own, or its group's photo when it is shared. The songs in it that have no cover of
++ * their own show it too.
++ */
++final class MusicPhoto {
 +
-+    private MusicNewPlaylist() {
++    /** Up to this size Telegram's small photo of a chat, 160 pixels wide, is sharp enough. */
++    private static final int SMALL_DP = 56;
++
++    /** Tells pictures apart: another picture has another key. */
++    final String key;
++    /** The playlist's own picture, or null for a group's photo. */
++    final File file;
++    /** A group's photo in full. */
++    final ImageLocation big;
++    private final ImageLocation small;
++    /** The tiny blurred preview that comes with a group, or null. */
++    final Bitmap preview;
++    final TLRPC.Chat chat;
++    final MusicLibrary.Playlist playlist;
++
++    private MusicPhoto(MusicLibrary.Playlist playlist, File file) {
++        this.playlist = playlist;
++        this.file = file;
++        key = "photo:" + file.getName();
++        big = small = ImageLocation.getForPath(file.getPath());
++        preview = null;
++        chat = null;
 +    }
 +
-+    /** The first colour that fewest playlists have, so a new one can be told apart at a glance. */
-+    private static int freshColor(MusicLibrary library) {
-+        final int[] used = new int[MusicLibrary.PLAYLIST_HUES.length];
-+        for (MusicLibrary.Playlist p : library.getPlaylists()) {
-+            for (int i = 0; i < used.length; i++) {
-+                if (p.hue1 == MusicLibrary.PLAYLIST_HUES[i]) {
-+                    used[i]++;
-+                }
-+            }
-+        }
-+        int best = 0;
-+        for (int i = 1; i < used.length; i++) {
-+            if (used[i] < used[best]) {
-+                best = i;
-+            }
-+        }
-+        return best;
++    private MusicPhoto(MusicLibrary.Playlist playlist, int account, TLRPC.Chat chat) {
++        this.playlist = playlist;
++        this.chat = chat;
++        key = "photo:" + chat.id + ":" + chat.photo.photo_id;
++        big = ImageLocation.getForChat(account, chat, ImageLocation.TYPE_BIG);
++        small = ImageLocation.getForChat(account, chat, ImageLocation.TYPE_SMALL);
++        preview = chat.photo.strippedBitmap == null ? null : chat.photo.strippedBitmap.getBitmap();
++        file = null;
 +    }
 +
-+    static void show(BaseFragment fragment, List<MusicLibrary.Track> tracks) {
-+        final Context context = fragment.getParentActivity();
-+        if (context == null) {
-+            return;
-+        }
-+        final Theme.ResourcesProvider rp = fragment.getResourceProvider();
-+        final MusicLibrary library = MusicLibrary.getInstance(fragment.getCurrentAccount());
-+        final int[] emoji = {0};
-+        final int[] hue = {freshColor(library)};
-+        final ArrayList<Long> members = new ArrayList<>();
-+
-+        final LinearLayout layout = new LinearLayout(context);
-+        layout.setOrientation(LinearLayout.VERTICAL);
-+
-+        final ImageView preview = new ImageView(context);
-+        final Runnable updatePreview = () -> preview.setImageDrawable(new MusicArt.CoverDrawable(
-+            MusicLibrary.PLAYLIST_HUES[hue[0]], MusicLibrary.PLAYLIST_HUES[hue[0]] + 60, MusicLibrary.PLAYLIST_EMOJI[emoji[0]], dp(16)));
-+        updatePreview.run();
-+        layout.addView(preview, LayoutHelper.createLinear(84, 84, Gravity.CENTER_HORIZONTAL, 0, 4, 0, 12));
-+
-+        final EditTextBoldCursor name = new EditTextBoldCursor(context);
-+        name.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 18);
-+        name.setTextColor(Theme.getColor(Theme.key_dialogTextBlack, rp));
-+        name.setHintText(getString(R.string.MusicTabPlaylistName));
-+        name.setHintColor(Theme.getColor(Theme.key_dialogTextGray3, rp));
-+        name.setSingleLine(true);
-+        name.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
-+        name.setBackground(null);
-+        name.setLineColors(Theme.getColor(Theme.key_dialogInputField, rp), Theme.getColor(Theme.key_dialogInputFieldActivated, rp), Theme.getColor(Theme.key_text_RedBold, rp));
-+        name.setCursorColor(Theme.getColor(Theme.key_dialogTextBlack, rp));
-+        name.setCursorSize(dp(20));
-+        name.setCursorWidth(1.5f);
-+        name.setPadding(0, dp(4), 0, dp(8));
-+        layout.addView(name, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, 40, 24, 0, 24, 8));
-+
-+        // Cover emoji
-+        final HorizontalScrollView emojiScroll = new HorizontalScrollView(context);
-+        emojiScroll.setHorizontalScrollBarEnabled(false);
-+        final LinearLayout emojiRow = new LinearLayout(context);
-+        emojiRow.setPadding(dp(20), 0, dp(20), 0);
-+        emojiScroll.addView(emojiRow);
-+        final TextView[] emojiViews = new TextView[MusicLibrary.PLAYLIST_EMOJI.length];
-+        final int selectedBg = Theme.multAlpha(Theme.getColor(Theme.key_featuredStickers_addButton, rp), 0.18f);
-+        for (int i = 0; i < emojiViews.length; i++) {
-+            final int index = i;
-+            final TextView view = new TextView(context);
-+            view.setText(MusicLibrary.PLAYLIST_EMOJI[i]);
-+            // The default colour is partly see-through, and emoji would be too.
-+            view.setTextColor(Theme.getColor(Theme.key_dialogTextBlack, rp));
-+            view.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 22);
-+            view.setGravity(Gravity.CENTER);
-+            view.setContentDescription(MusicLibrary.PLAYLIST_EMOJI[i]);
-+            view.setOnClickListener(v -> {
-+                emoji[0] = index;
-+                for (int k = 0; k < emojiViews.length; k++) {
-+                    emojiViews[k].setBackground(k == index ? Theme.createRoundRectDrawable(dp(20), selectedBg) : null);
-+                }
-+                updatePreview.run();
-+            });
-+            view.setBackground(i == 0 ? Theme.createRoundRectDrawable(dp(20), selectedBg) : null);
-+            emojiViews[i] = view;
-+            emojiRow.addView(view, LayoutHelper.createLinear(40, 40, 0, 0, 4, 0));
-+        }
-+        layout.addView(emojiScroll, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, 44, 0, 0, 0, 6));
-+
-+        // Colours
-+        final LinearLayout colorRow = new LinearLayout(context);
-+        colorRow.setPadding(dp(22), 0, dp(22), 0);
-+        final View[] colorViews = new View[MusicLibrary.PLAYLIST_HUES.length];
-+        for (int i = 0; i < colorViews.length; i++) {
-+            final int index = i;
-+            final FrameLayout frame = new FrameLayout(context);
-+            final View dot = new View(context);
-+            dot.setBackground(new MusicArt.CoverDrawable(MusicLibrary.PLAYLIST_HUES[i], MusicLibrary.PLAYLIST_HUES[i] + 60, null, 0, true));
-+            frame.addView(dot, LayoutHelper.createFrame(28, 28, Gravity.CENTER));
-+            frame.setContentDescription(LocaleController.formatString(R.string.MusicTabColorN, i + 1));
-+            frame.setOnClickListener(v -> {
-+                hue[0] = index;
-+                for (int k = 0; k < colorViews.length; k++) {
-+                    colorViews[k].setBackground(k == index ? Theme.createRoundRectDrawable(dp(18), selectedBg) : null);
-+                }
-+                updatePreview.run();
-+            });
-+            frame.setBackground(i == hue[0] ? Theme.createRoundRectDrawable(dp(18), selectedBg) : null);
-+            colorViews[i] = frame;
-+            colorRow.addView(frame, LayoutHelper.createLinear(36, 36, 0, 0, 6, 0));
-+        }
-+        layout.addView(colorRow, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, 40, 0, 0, 0, 10));
-+
-+        // People come later, from the playlist's Add member button: sharing makes a group chat for the playlist.
-+        final TextView membersHint = new TextView(context);
-+        membersHint.setText(getString(R.string.MusicTabNewPlaylistHint));
-+        membersHint.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 14);
-+        membersHint.setTextColor(Theme.getColor(Theme.key_dialogTextGray3, rp));
-+        layout.addView(membersHint, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 24, 4, 24, 8));
-+
-+        final AlertDialog.Builder builder = new AlertDialog.Builder(context, rp);
-+        builder.setTitle(getString(R.string.MusicTabNewPlaylist));
-+        builder.setView(layout);
-+        builder.setPositiveButton(getString(R.string.Create), (dialog, which) -> {
-+            final String title = name.getText() == null ? "" : name.getText().toString().trim();
-+            final int h = MusicLibrary.PLAYLIST_HUES[hue[0]];
-+            final MusicLibrary.Playlist p = library.createPlaylist(TextUtils.isEmpty(title) ? getString(R.string.MusicTabUntitled) : title, MusicLibrary.PLAYLIST_EMOJI[emoji[0]], h, h + 60);
-+            if (tracks != null && !tracks.isEmpty()) {
-+                library.addToPlaylist(p, tracks, MusicLibrary.ME);
++    /** The playlist's picture, or null when it has none and shows its emoji instead. */
++    static MusicPhoto of(int account, MusicLibrary.Playlist playlist) {
++        if (playlist != null) {
++            final MusicLibrary library = MusicLibrary.getInstance(account);
++            switch (library.pictureKind(playlist)) {
++                case MusicLibrary.PICTURE_OWN:
++                    return new MusicPhoto(playlist, library.photoFile(playlist));
++                case MusicLibrary.PICTURE_GROUP:
++                    final MusicPhoto photo = new MusicPhoto(playlist, account, MusicCloud.getInstance(account).getChat(playlist));
++                    return photo.big == null && photo.preview == null ? null : photo;
 +            }
-+            fragment.presentFragment(MusicPlaylistActivity.of(p.id, false));
-+        });
-+        builder.setNegativeButton(getString(R.string.Cancel), null);
-+        final AlertDialog dialog = builder.create();
-+        fragment.showDialog(dialog);
-+        name.requestFocus();
-+        AndroidUtilities.runOnUIThread(() -> AndroidUtilities.showKeyboard(name), 200);
++        }
++        return null;
 +    }
 +
-+    /** Add songs to a playlist: the existing ones, or a new one. */
-+    static void pickPlaylist(BaseFragment fragment, List<MusicLibrary.Track> tracks) {
-+        if (fragment.getParentActivity() == null) {
-+            return;
++    static boolean same(MusicPhoto a, MusicPhoto b) {
++        return a == b || a != null && b != null && a.key.equals(b.key);
++    }
++
++    /** Shows the picture; until it is loaded, its preview or the playlist's colours. */
++    void show(BackupImageView view, int sizeDp, int radiusDp) {
++        final Drawable until = preview != null
++            ? new BitmapDrawable(ApplicationLoader.applicationContext.getResources(), preview)
++            : new MusicArt.CoverDrawable(playlist.hue1, playlist.hue2, null, dp(radiusDp));
++        final String filter = sizeDp + "_" + sizeDp;
++        if (sizeDp <= SMALL_DP || big == small) {
++            view.setImage(small, filter, until, chat);
++        } else {
++            view.setImage(big, filter, small, "50_50", until, null, 0, 0, chat);
 +        }
-+        final MusicLibrary library = MusicLibrary.getInstance(fragment.getCurrentAccount());
-+        final List<MusicLibrary.Playlist> playlists = library.getPlaylists();
-+        final CharSequence[] items = new CharSequence[playlists.size() + 1];
-+        final int[] icons = new int[items.length];
-+        items[0] = getString(R.string.MusicTabNewPlaylist);
-+        icons[0] = R.drawable.msg_add;
-+        for (int i = 0; i < playlists.size(); i++) {
-+            items[i + 1] = playlists.get(i).emoji + "  " + playlists.get(i).title;
-+            icons[i + 1] = 0;
-+        }
-+        final BottomSheet.Builder builder = new BottomSheet.Builder(fragment.getParentActivity(), false, fragment.getResourceProvider());
-+        builder.setTitle(getString(R.string.MusicTabAddToPlaylist), true);
-+        builder.setItems(items, icons, (dialog, which) -> {
-+            if (which == 0) {
-+                show(fragment, tracks);
-+                return;
-+            }
-+            final MusicLibrary.Playlist p = playlists.get(which - 1);
-+            final int added = library.addToPlaylist(p, tracks, MusicLibrary.ME);
-+            BulletinFactory.of(fragment).createSimpleBulletin(R.raw.done, added == 0
-+                ? LocaleController.formatString(R.string.MusicTabAlreadyIn, p.title)
-+                : LocaleController.formatString(R.string.MusicTabAddedToPlaylist, p.title, LocaleController.formatPluralString("MusicTabSongsCount", added))).show();
-+        });
-+        fragment.showDialog(builder.create());
 +    }
 +}
 diff --git a/TMessagesProj/src/main/java/org/telegram/ui/Music/MusicPickSongsActivity.java b/TMessagesProj/src/main/java/org/telegram/ui/Music/MusicPickSongsActivity.java
 new file mode 100644
-index 0000000..16c48fa
+index 0000000..cade1f8
 --- /dev/null
 +++ b/TMessagesProj/src/main/java/org/telegram/ui/Music/MusicPickSongsActivity.java
-@@ -0,0 +1,741 @@
+@@ -0,0 +1,628 @@
 +/*
 + * Music tab concept for Telegram for Android.
 + * It is licensed under GNU GPL v. 2 or later, like the rest of the app.
@@ -10837,7 +11891,6 @@ index 0000000..16c48fa
 +import org.telegram.messenger.MessageObject;
 +import org.telegram.messenger.R;
 +import org.telegram.messenger.UserConfig;
-+import org.telegram.messenger.UserObject;
 +import org.telegram.messenger.Utilities;
 +import org.telegram.messenger.music.MusicLibrary;
 +import org.telegram.messenger.music.MusicPlayer;
@@ -10848,7 +11901,6 @@ index 0000000..16c48fa
 +import org.telegram.ui.ActionBar.BackDrawable;
 +import org.telegram.ui.ActionBar.BaseFragment;
 +import org.telegram.ui.ActionBar.SimpleActionBarMenu;
-+import org.telegram.ui.ActionBar.Theme;
 +import org.telegram.ui.BasePermissionsActivity;
 +import org.telegram.ui.Cells.TextInfoPrivacyCell;
 +import org.telegram.ui.Components.Bulletin;
@@ -10865,20 +11917,15 @@ index 0000000..16c48fa
 +import java.util.List;
 +
 +/**
-+ * Picks songs to add, from a chat's Music section (the existing {@code messages.search} with
-+ * {@code inputMessagesFilterMusic}), from Saved Messages, from what friends sent in private chats (the same filter in
-+ * {@code messages.searchGlobal}, people's chats only), from files on the phone, or, for a playlist, from Music itself.
-+ * Songs already in Music are marked; adding them again changes nothing.
++ * Picks songs to add, from the Music section of a chat with a friend, a group, a channel or Saved Messages (the existing
++ * {@code messages.search} with {@code inputMessagesFilterMusic}), from files on the phone, or, for a playlist, from Music
++ * itself. Songs already in Music are marked; adding them again changes nothing.
 + */
 +public class MusicPickSongsActivity extends BaseFragment implements MusicLibrary.Listener {
 +
 +    private static final int SOURCE_CHAT = 0;
 +    private static final int SOURCE_PHONE = 1;
 +    private static final int SOURCE_LIBRARY = 2;
-+    private static final int SOURCE_FRIENDS = 3;
-+
-+    /** Pages of friends' songs read without scrolling, so search covers more than the first screen. */
-+    private static final int FRIENDS_AUTO_PAGES = 5;
 +
 +    private static final int MENU_SEARCH = 1;
 +    private static final int MENU_SELECT_ALL = 2;
@@ -10905,23 +11952,12 @@ index 0000000..16c48fa
 +        return new MusicPickSongsActivity(args);
 +    }
 +
-+    /** Songs contacts and other people sent this user in private chats, newest first, each with who sent it. */
-+    public static MusicPickSongsActivity forFriends(String playlistId) {
-+        final Bundle args = new Bundle();
-+        args.putInt("source", SOURCE_FRIENDS);
-+        args.putString("playlist_id", playlistId);
-+        return new MusicPickSongsActivity(args);
-+    }
-+
 +    /** One song in the list: a message from a chat or a file, wrapped as a playable message. */
 +    private static final class Entry {
 +        MessageObject messageObject;
 +        MusicLibrary.Track track;
 +        String title;
 +        String performer;
-+        /** For songs from friends: who sent it, and their first name (shown, and found by search). */
-+        long fromId;
-+        String fromName;
 +    }
 +
 +    private int source;
@@ -10944,13 +11980,6 @@ index 0000000..16c48fa
 +    private boolean endReached;
 +    private int requestId = -1;
 +    private int totalCount = -1;
-+    /** Where the next page of friends' songs starts, as {@code messages.searchGlobal} pages. */
-+    private int friendsRate;
-+    private TLRPC.InputPeer friendsOffsetPeer;
-+    private int friendsOffsetId;
-+    private int friendsPages;
-+    private int friendsSeen;
-+    private final HashSet<Long> friendsDocuments = new HashSet<>();
 +
 +    public MusicPickSongsActivity(Bundle args) {
 +        super(args);
@@ -11009,9 +12038,6 @@ index 0000000..16c48fa
 +        }
 +        if (source == SOURCE_LIBRARY) {
 +            return getString(R.string.MusicTabFromMusic);
-+        }
-+        if (source == SOURCE_FRIENDS) {
-+            return getString(R.string.MusicTabFromFriends);
 +        }
 +        if (dialogId == UserConfig.getInstance(currentAccount).getClientUserId()) {
 +            return getString(R.string.SavedMessages);
@@ -11101,12 +12127,8 @@ index 0000000..16c48fa
 +            @Override
 +            public void onScrolled(RecyclerView recyclerView, int dx, int dy) {
 +                final LinearLayoutManager lm = (LinearLayoutManager) listView.getLayoutManager();
-+                if (!loading && !endReached && lm.findLastVisibleItemPosition() > shown.size() - 10) {
-+                    if (source == SOURCE_CHAT) {
-+                        loadChat();
-+                    } else if (source == SOURCE_FRIENDS) {
-+                        loadFriends();
-+                    }
++                if (source == SOURCE_CHAT && !loading && !endReached && lm.findLastVisibleItemPosition() > shown.size() - 10) {
++                    loadChat();
 +                }
 +            }
 +        });
@@ -11173,85 +12195,11 @@ index 0000000..16c48fa
 +    private void load() {
 +        if (source == SOURCE_CHAT) {
 +            loadChat();
-+        } else if (source == SOURCE_FRIENDS) {
-+            loadFriends();
 +        } else if (source == SOURCE_PHONE) {
 +            loadPhone();
 +        } else {
 +            loadLibrary();
 +        }
-+    }
-+
-+    /**
-+     * Songs friends sent this user in private chats: Telegram's global search for music in people's chats. Songs the
-+     * user sent, Saved Messages, bots and Telegram's service notifications are left out, and a song sent several times
-+     * shows once, newest first.
-+     */
-+    private void loadFriends() {
-+        if (loading || endReached) {
-+            return;
-+        }
-+        loading = true;
-+        showLoading(true);
-+        final TLRPC.TL_messages_searchGlobal req = new TLRPC.TL_messages_searchGlobal();
-+        req.q = "";
-+        req.filter = new TLRPC.TL_inputMessagesFilterMusic();
-+        req.users_only = true;
-+        req.limit = 100;
-+        req.offset_rate = friendsRate;
-+        req.offset_id = friendsOffsetId;
-+        req.offset_peer = friendsOffsetPeer != null ? friendsOffsetPeer : new TLRPC.TL_inputPeerEmpty();
-+        requestId = getConnectionsManager().sendRequestTyped(req, AndroidUtilities::runOnUIThread, (res, err) -> {
-+            requestId = -1;
-+            loading = false;
-+            if (res == null) {
-+                endReached = true;
-+                showLoading(false);
-+                applyQuery();
-+                return;
-+            }
-+            getMessagesController().putUsers(res.users, false);
-+            getMessagesController().putChats(res.chats, false);
-+            final long me = getUserConfig().getClientUserId();
-+            TLRPC.Message last = null;
-+            for (TLRPC.Message message : res.messages) {
-+                last = message;
-+                final long friend = message.peer_id == null ? 0 : message.peer_id.user_id;
-+                if (message.out || friend == 0 || friend == me) {
-+                    continue;
-+                }
-+                final TLRPC.User user = getMessagesController().getUser(friend);
-+                if (user == null || user.bot || UserObject.isService(friend)) {
-+                    continue;
-+                }
-+                final MessageObject messageObject = new MessageObject(currentAccount, message, false, true);
-+                if (!messageObject.isMusic() || messageObject.getDocument() != null && !friendsDocuments.add(messageObject.getDocument().id)) {
-+                    continue;
-+                }
-+                final Entry entry = new Entry();
-+                entry.messageObject = messageObject;
-+                entry.title = messageObject.getMusicTitle();
-+                entry.performer = messageObject.getMusicAuthor();
-+                entry.fromId = friend;
-+                entry.fromName = UserObject.getFirstName(user);
-+                all.add(entry);
-+            }
-+            friendsPages++;
-+            friendsSeen += res.messages.size();
-+            if (last != null) {
-+                friendsOffsetId = last.id;
-+                friendsOffsetPeer = getMessagesController().getInputPeer(MessageObject.getPeerId(last.peer_id));
-+            }
-+            // Paged like Telegram's own media search: the next page starts after the last message, at its rate.
-+            friendsRate = res.next_rate;
-+            final int total = res instanceof TLRPC.TL_messages_messagesSlice ? Math.max(res.count, friendsSeen) : friendsSeen;
-+            endReached = res.messages.isEmpty() || last == null || friendsSeen >= total;
-+            showLoading(false);
-+            applyQuery();
-+            if (!endReached && friendsPages < FRIENDS_AUTO_PAGES) {
-+                loadFriends();
-+            }
-+        });
 +    }
 +
 +    private void showLoading(boolean show) {
@@ -11404,15 +12352,14 @@ index 0000000..16c48fa
 +        if (tokens.isEmpty()) {
 +            shown.addAll(all);
 +        } else {
-+            // Songs from friends are also found by the friend's name.
-+            shown.addAll(MusicSearch.rank(all, tokens, (e, t) -> MusicSearch.titleScore(e.title, e.fromName == null ? e.performer : (e.performer == null ? e.fromName : e.performer + " " + e.fromName), t), Integer.MAX_VALUE));
++            shown.addAll(MusicSearch.rank(all, tokens, (e, t) -> MusicSearch.titleScore(e.title, e.performer, t), Integer.MAX_VALUE));
 +        }
 +        if (adapter != null) {
 +            adapter.notifyDataSetChanged();
 +        }
 +        if (emptyView != null) {
 +            if (shown.isEmpty() && !loading) {
-+                emptyView.setText(query != null ? LocaleController.formatString(R.string.MusicTabNoResults, query.trim()) : getString(source == SOURCE_PHONE ? R.string.MusicTabNoPhoneSongs : source == SOURCE_FRIENDS ? R.string.MusicTabNoFriendSongs : R.string.MusicTabNoSongsInChat));
++                emptyView.setText(query != null ? LocaleController.formatString(R.string.MusicTabNoResults, query.trim()) : getString(source == SOURCE_PHONE ? R.string.MusicTabNoPhoneSongs : R.string.MusicTabNoSongsInChat));
 +                emptyView.setVisibility(View.VISIBLE);
 +            } else {
 +                emptyView.setVisibility(View.GONE);
@@ -11482,8 +12429,6 @@ index 0000000..16c48fa
 +            tracks.addAll(imported.tracks);
 +            final int count = library.addToPlaylist(playlist, tracks, MusicLibrary.ME);
 +            text = LocaleController.formatString(R.string.MusicTabAddedToPlaylist, playlist.title, LocaleController.formatPluralString("MusicTabSongsCount", count));
-+        } else if (source == SOURCE_FRIENDS) {
-+            text = LocaleController.formatString(R.string.MusicTabAddedFromFriends, LocaleController.formatPluralString("MusicTabSongsCount", imported.added.size()));
 +        } else {
 +            text = LocaleController.formatString(R.string.MusicTabAddedToMusic, LocaleController.formatPluralString("MusicTabSongsCount", imported.added.size()), sourceTitle());
 +        }
@@ -11530,12 +12475,8 @@ index 0000000..16c48fa
 +            }
 +            final boolean already = isAlready(entry);
 +            final String cleaned = MusicLibrary.cleanArtist(entry.performer);
-+            String line = cleaned == null ? getString(R.string.AudioUnknownArtist) : cleaned;
-+            if (entry.fromId != 0 && entry.fromName != null) {
-+                // Who sent it, with their photo before the line.
-+                line = LocaleController.formatString(R.string.MusicTabFromFriendLine, line, entry.fromName);
-+            }
-+            cell.set(track, entry.messageObject, already ? LocaleController.formatString(playlistId != null ? R.string.MusicTabArtistInPlaylist : R.string.MusicTabArtistInMusic, line) : line, entry.fromId, position < shown.size() - 1);
++            final String line = cleaned == null ? getString(R.string.AudioUnknownArtist) : cleaned;
++            cell.set(track, entry.messageObject, null, already ? LocaleController.formatString(playlistId != null ? R.string.MusicTabArtistInPlaylist : R.string.MusicTabArtistInMusic, line) : line, 0, position < shown.size() - 1);
 +            cell.setChecked(selected.contains(entry), false);
 +            cell.setAlpha(already ? 0.5f : 1f);
 +        }
@@ -11601,10 +12542,10 @@ index 0000000..9c492b9
 +}
 diff --git a/TMessagesProj/src/main/java/org/telegram/ui/Music/MusicPlaylistActivity.java b/TMessagesProj/src/main/java/org/telegram/ui/Music/MusicPlaylistActivity.java
 new file mode 100644
-index 0000000..46bb825
+index 0000000..1fb9df1
 --- /dev/null
 +++ b/TMessagesProj/src/main/java/org/telegram/ui/Music/MusicPlaylistActivity.java
-@@ -0,0 +1,1919 @@
+@@ -0,0 +1,1923 @@
 +/*
 + * Music tab concept for Telegram for Android.
 + * It is licensed under GNU GPL v. 2 or later, like the rest of the app.
@@ -11619,7 +12560,6 @@ index 0000000..46bb825
 +import android.annotation.SuppressLint;
 +import android.content.Context;
 +import android.os.Bundle;
-+import android.text.InputType;
 +import android.text.TextUtils;
 +import android.util.TypedValue;
 +import android.view.Gravity;
@@ -11647,7 +12587,6 @@ index 0000000..46bb825
 +import org.telegram.messenger.music.MusicLibrary;
 +import org.telegram.messenger.music.MusicPlayer;
 +import org.telegram.messenger.music.MusicCloud;
-+import org.telegram.messenger.music.MusicSync;
 +import org.telegram.tgnet.ConnectionsManager;
 +import org.telegram.tgnet.TLObject;
 +import org.telegram.tgnet.TLRPC;
@@ -11660,8 +12599,8 @@ index 0000000..46bb825
 +import org.telegram.ui.ActionBar.EdgeToEdgeSupportMode;
 +import org.telegram.ui.ActionBar.Theme;
 +import org.telegram.ui.ChatActivity;
++import org.telegram.ui.Components.BackupImageView;
 +import org.telegram.ui.Components.BulletinFactory;
-+import org.telegram.ui.Components.EditTextBoldCursor;
 +import org.telegram.ui.Components.ItemOptions;
 +import org.telegram.ui.Components.LayoutHelper;
 +import org.telegram.ui.Components.PlayPauseDrawable;
@@ -11669,6 +12608,7 @@ index 0000000..46bb825
 +import org.telegram.ui.Components.SeekBarView;
 +import org.telegram.ui.DialogsActivity;
 +import org.telegram.ui.GroupCreateActivity;
++import org.telegram.ui.ProfileActivity;
 +
 +import java.util.ArrayList;
 +import java.util.Collections;
@@ -11684,7 +12624,7 @@ index 0000000..46bb825
 + */
 +public class MusicPlaylistActivity extends BaseFragment implements MusicLibrary.Listener, MusicPlayer.Listener, MusicCloud.Listener, NotificationCenter.NotificationCenterDelegate {
 +
-+    private static final int MENU_RENAME = 1;
++    private static final int MENU_EDIT = 1;
 +    private static final int MENU_SHARE_TO_GROUP = 2;
 +    private static final int MENU_OPEN_GROUP = 3;
 +    private static final int MENU_DELETE = 8;
@@ -11706,6 +12646,8 @@ index 0000000..46bb825
 +    private boolean sharing;
 +    private MusicLibrary.Playlist playlist;
 +
++    private View header;
++    private BackupImageView headerCover;
 +    private StageView stage;
 +    private FrameLayout panel;
 +    private TextView panelTitle;
@@ -11816,6 +12758,9 @@ index 0000000..46bb825
 +        actionBar.setBackgroundColor(0);
 +        actionBar.setCastShadows(false);
 +        actionBar.setBackButtonImage(R.drawable.ic_ab_back);
++        actionBar.addView(header = createHeader(context), 0, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.MATCH_PARENT, Gravity.TOP | Gravity.LEFT, 54, 0, 54, 0));
++        actionBar.setAdditionalTextLeft(dp(32));
++        actionBar.setTitleRightMargin(dp(32));
 +        applyStageHeaderColors();
 +        actionBar.setActionBarMenuOnItemClick(new ActionBar.ActionBarMenuOnItemClick() {
 +            @Override
@@ -11826,7 +12771,7 @@ index 0000000..46bb825
 +        final ActionBarMenu menu = actionBar.createMenu();
 +        final ActionBarMenuItem other = menu.addItem(0, R.drawable.ic_ab_other);
 +        other.setContentDescription(getString(R.string.AccDescrMoreOptions));
-+        other.addSubItem(MENU_RENAME, R.drawable.msg_edit, getString(R.string.MusicTabRename));
++        other.addSubItem(MENU_EDIT, R.drawable.msg_edit, getString(R.string.MusicTabEditPlaylist));
 +        other.addSubItem(MENU_SHARE_TO_GROUP, R.drawable.msg_groups, getString(R.string.MusicTabShareToGroup));
 +        other.addSubItem(MENU_OPEN_GROUP, R.drawable.msg_groups, getString(R.string.MusicTabOpenGroupChat));
 +        final ActionBarMenuSubItem deleteItem = other.addSubItem(MENU_DELETE, R.drawable.msg_delete, getString(R.string.MusicTabDeletePlaylist));
@@ -12017,6 +12962,36 @@ index 0000000..46bb825
 +            AndroidUtilities.runOnUIThread(this::join, 350);
 +        }
 +        return fragmentView;
++    }
++
++    /** The playlist's picture, beside its name, as in a chat. Telegram's header draws the name itself. */
++    private View createHeader(Context context) {
++        headerCover = new BackupImageView(context);
++        final FrameLayout view = new FrameLayout(context) {
++            @Override
++            protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
++                // The header is lower on a phone held sideways, and reaches up under the status bar.
++                ((LayoutParams) headerCover.getLayoutParams()).bottomMargin = (ActionBar.getCurrentActionBarHeight() - dp(38)) / 2;
++                super.onMeasure(widthMeasureSpec, heightMeasureSpec);
++            }
++        };
++        view.addView(headerCover, LayoutHelper.createFrame(38, 38, Gravity.BOTTOM | Gravity.LEFT, 2, 0, 0, 0));
++        view.setOnClickListener(v -> openProfile());
++        return view;
++    }
++
++    /** A shared playlist's profile is its group's. One on this phone has only a picture and a name to show. */
++    private void openProfile() {
++        presentFragment(playlist.isShared() ? ProfileActivity.of(-playlist.chatId) : MusicEditPlaylistActivity.of(playlist));
++    }
++
++    private void updateHeader() {
++        final CharSequence line = membersLine();
++        actionBar.setTitle(playlist.title);
++        actionBar.setSubtitle(line);
++        if (header != null) {
++            header.setContentDescription(playlist.title + ", " + line);
++        }
 +    }
 +
 +    // ------------------------------------------------------------------ the rising tracklist
@@ -12259,9 +13234,9 @@ index 0000000..46bb825
 +                ? getString(R.string.MusicTabNoSongsYet)
 +                : LocaleController.formatPluralString("MusicTabSongsCount", tracks.size()) + ", " + MusicLibrary.formatTotal(library.totalDuration(tracks)));
 +        }
-+        actionBar.setTitle(MusicArt.titleOf(playlist));
-+        actionBar.setSubtitle(membersLine());
++        updateHeader();
 +        if (stage != null) {
++            MusicArt.setPlaylistCover(headerCover, currentAccount, playlist, 38, 10);
 +            stage.update(animated);
 +        }
 +        // The small play button shows only while this playlist plays.
@@ -12293,7 +13268,7 @@ index 0000000..46bb825
 +            stage.update(true);
 +        }
 +        applySheet();
-+        actionBar.setSubtitle(membersLine());
++        updateHeader();
 +        if (listView != null) {
 +            final MusicLibrary.Item current = currentItem();
 +            for (int i = 0; i < listView.getChildCount(); i++) {
@@ -12551,8 +13526,15 @@ index 0000000..46bb825
 +            }
 +            final AlertDialog.Builder builder = new AlertDialog.Builder(fragment.getParentActivity(), resourceProvider);
 +            builder.setTitle(getString(R.string.MusicTabShareToGroup));
-+            builder.setMessage(AndroidUtilities.replaceTags(LocaleController.formatString(R.string.MusicTabShareToGroupText,
-+                chat == null ? "" : chat.title, LocaleController.formatPluralString("MusicTabSongsCount", playlist.items.size()))));
++            String text = LocaleController.formatString(R.string.MusicTabShareToGroupText,
++                chat == null ? "" : chat.title, LocaleController.formatPluralString("MusicTabSongsCount", playlist.items.size()));
++            // From then on the two have one picture.
++            if (ChatObject.hasPhoto(chat)) {
++                text += " " + getString(R.string.MusicTabTakesGroupPhoto);
++            } else if (library.photoFile(playlist) != null && chat != null && ChatObject.canChangeChatInfo(chat)) {
++                text += " " + getString(R.string.MusicTabGroupTakesPhoto);
++            }
++            builder.setMessage(AndroidUtilities.replaceTags(text));
 +            builder.setPositiveButton(getString(R.string.MusicTabShare), (d, w) -> {
 +                fragment.finishFragment();
 +                setSharing(true);
@@ -12670,12 +13652,12 @@ index 0000000..46bb825
 +    private void onMenu(int id) {
 +        if (id == -1) {
 +            finishFragment();
-+        } else if (id == MENU_RENAME) {
-+            if (playlist.isShared() && !cloud.canRename(playlist)) {
-+                BulletinFactory.of(this).createSimpleBulletin(R.raw.info, getString(R.string.MusicTabOnlyAdminsRename)).show();
-+                return;
++        } else if (id == MENU_EDIT) {
++            if (cloud.canEdit(playlist)) {
++                presentFragment(MusicEditPlaylistActivity.of(playlist));
++            } else {
++                BulletinFactory.of(this).createSimpleBulletin(R.raw.info, getString(R.string.MusicTabOnlyAdminsEdit), MESSAGE_LINES).show();
 +            }
-+            rename();
 +        } else if (id == MENU_SHARE_TO_GROUP) {
 +            pickGroupChat();
 +        } else if (id == MENU_OPEN_GROUP) {
@@ -12685,47 +13667,10 @@ index 0000000..46bb825
 +                player.leave(playlist);
 +            }
 +            final MusicLibrary.DeletedPlaylist deleted = library.deletePlaylist(playlist);
-+            BulletinFactory.global().createUndoBulletin(LocaleController.formatString(playlist.isShared() ? R.string.MusicTabSharedRemoved : R.string.MusicTabPlaylistDeleted, playlist.title), () -> library.restorePlaylist(deleted), null).show();
++            final String text = LocaleController.formatString(playlist.isShared() ? R.string.MusicTabSharedRemoved : R.string.MusicTabPlaylistDeleted, playlist.title);
++            // The library tells its listeners first, and this screen closes: the message is for the one below.
++            AndroidUtilities.runOnUIThread(() -> BulletinFactory.global().createUndoBulletin(text, () -> library.restorePlaylist(deleted), null).show());
 +        }
-+    }
-+
-+    private void rename() {
-+        final Context context = getParentActivity();
-+        if (context == null) {
-+            return;
-+        }
-+        final EditTextBoldCursor field = new EditTextBoldCursor(context);
-+        field.setText(playlist.title);
-+        field.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 18);
-+        field.setTextColor(getThemedColor(Theme.key_dialogTextBlack));
-+        field.setSingleLine(true);
-+        field.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
-+        field.setBackground(null);
-+        field.setLineColors(getThemedColor(Theme.key_dialogInputField), getThemedColor(Theme.key_dialogInputFieldActivated), getThemedColor(Theme.key_text_RedBold));
-+        field.setCursorColor(getThemedColor(Theme.key_dialogTextBlack));
-+        field.setPadding(0, dp(4), 0, dp(8));
-+        final FrameLayout frame = new FrameLayout(context);
-+        frame.addView(field, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, 40, Gravity.TOP, 24, 4, 24, 4));
-+        final AlertDialog.Builder builder = new AlertDialog.Builder(context, resourceProvider);
-+        builder.setTitle(getString(R.string.MusicTabRename));
-+        builder.setView(frame);
-+        builder.setPositiveButton(getString(R.string.Done), (dialog, which) -> {
-+            final String title = field.getText().toString().trim();
-+            if (TextUtils.isEmpty(title)) {
-+                return;
-+            }
-+            if (playlist.isShared()) {
-+                // The group's title is the playlist's name: everyone sees the change.
-+                cloud.rename(playlist, title);
-+            } else {
-+                library.renamePlaylist(playlist, title);
-+            }
-+        });
-+        builder.setNegativeButton(getString(R.string.Cancel), null);
-+        showDialog(builder.create());
-+        field.requestFocus();
-+        field.setSelection(field.length());
-+        AndroidUtilities.runOnUIThread(() -> AndroidUtilities.showKeyboard(field), 200);
 +    }
 +
 +    private void showItemOptions(View anchor, MusicLibrary.Item item) {
@@ -12737,7 +13682,7 @@ index 0000000..46bb825
 +        if (playlist.isShared() && !item.isPosted() && item.refused) {
 +            options.add(R.drawable.msg_retry, getString(R.string.MusicTabPostAgain), () -> cloud.postAgain(playlist));
 +        }
-+        options.add(R.drawable.msg_add, getString(R.string.MusicTabAddToPlaylist), () -> MusicNewPlaylist.pickPlaylist(this, Collections.singletonList(track)));
++        options.add(R.drawable.msg_add, getString(R.string.MusicTabAddToPlaylist), () -> MusicPlaylistPicker.show(this, Collections.singletonList(track)));
 +        final boolean inGroup = playlist.isShared() && item.isPosted();
 +        final long showDialogId = inGroup ? -playlist.chatId : track.dialogId;
 +        final int showMessageId = inGroup ? item.messageId : track.messageId;
@@ -12823,7 +13768,7 @@ index 0000000..46bb825
 +            final CharSequence line = !waits ? MusicFormat.artistAddedBy(track, item.addedBy, shared)
 +                : getString(item.refused ? R.string.MusicTabNotPosted : R.string.MusicTabPosting);
 +            // No dividers: rows sit on the sheet like tiles, and the playing one gets a rounded tint.
-+            cell.set(track, library.getMessageObject(track), line, by, false);
++            cell.set(track, library.getMessageObject(track), playlist, line, by, false);
 +            cell.setWaiting(waits);
 +            cell.setCurrent(item == currentItem(), player.isPlaying());
 +            cell.setHighlighted(library.recentlyAdded.contains(item.id));
@@ -13412,7 +14357,7 @@ index 0000000..46bb825
 +
 +            // song or ways to start
 +            if (active && track != null) {
-+                art.showSong(track, library.getMessageObject(track));
++                art.showSong(track, library.getMessageObject(track), MusicPhoto.of(currentAccount, playlist));
 +                held = player.isHeld(playlist);
 +                setTextIfChanged(songTitle, TextUtils.isEmpty(track.title) ? getString(R.string.AudioUnknownTitle) : track.title);
 +                final MusicLibrary.Item item = player.currentItem(playlist);
@@ -13433,7 +14378,7 @@ index 0000000..46bb825
 +                updateProgress();
 +            } else {
 +                held = false;
-+                art.showPlaylist(playlist.hue1, playlist.hue2, playlist.emoji);
++                art.showPlaylist(playlist, MusicPhoto.of(currentAccount, playlist));
 +                updateWaysToStart(shared, live);
 +            }
 +            if (wasActive != active) {
@@ -13524,12 +14469,110 @@ index 0000000..46bb825
 +        return DialogObject.getShortName(account, dialogId);
 +    }
 +}
+diff --git a/TMessagesProj/src/main/java/org/telegram/ui/Music/MusicPlaylistPicker.java b/TMessagesProj/src/main/java/org/telegram/ui/Music/MusicPlaylistPicker.java
+new file mode 100644
+index 0000000..bce8a3c
+--- /dev/null
++++ b/TMessagesProj/src/main/java/org/telegram/ui/Music/MusicPlaylistPicker.java
+@@ -0,0 +1,92 @@
++/*
++ * Music tab concept for Telegram for Android.
++ * It is licensed under GNU GPL v. 2 or later, like the rest of the app.
++ */
++
++package org.telegram.ui.Music;
++
++import static org.telegram.messenger.LocaleController.getString;
++
++import android.view.ViewGroup;
++
++import androidx.recyclerview.widget.LinearLayoutManager;
++import androidx.recyclerview.widget.RecyclerView;
++
++import org.telegram.messenger.LocaleController;
++import org.telegram.messenger.R;
++import org.telegram.messenger.music.MusicLibrary;
++import org.telegram.ui.ActionBar.BaseFragment;
++import org.telegram.ui.ActionBar.BottomSheet;
++import org.telegram.ui.Components.BulletinFactory;
++import org.telegram.ui.Components.RecyclerListView;
++
++import java.util.List;
++
++/** "Add to playlist": the playlists with their pictures, and first of all a new one. */
++final class MusicPlaylistPicker extends BottomSheet {
++
++    static void show(BaseFragment fragment, List<MusicLibrary.Track> tracks) {
++        if (fragment.getParentActivity() != null) {
++            fragment.showDialog(new MusicPlaylistPicker(fragment, tracks));
++        }
++    }
++
++    private MusicPlaylistPicker(BaseFragment fragment, List<MusicLibrary.Track> tracks) {
++        super(fragment.getParentActivity(), false, fragment.getResourceProvider());
++        fixNavigationBar();
++        setTitle(getString(R.string.MusicTabAddToPlaylist), true);
++        final MusicLibrary library = MusicLibrary.getInstance(fragment.getCurrentAccount());
++        final List<MusicLibrary.Playlist> playlists = library.getPlaylists();
++        final RecyclerListView list = new RecyclerListView(getContext(), resourcesProvider);
++        list.setLayoutManager(new LinearLayoutManager(getContext()));
++        list.setVerticalScrollBarEnabled(false);
++        list.setAdapter(new RecyclerListView.SelectionAdapter() {
++            @Override
++            public boolean isEnabled(RecyclerView.ViewHolder holder) {
++                return true;
++            }
++
++            @Override
++            public int getItemCount() {
++                return 1 + playlists.size();
++            }
++
++            @Override
++            public RecyclerView.ViewHolder onCreateViewHolder(ViewGroup parent, int viewType) {
++                final MusicRowCell cell = new MusicRowCell(getContext(), resourcesProvider);
++                cell.setLayoutParams(new RecyclerView.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
++                return new RecyclerListView.Holder(cell);
++            }
++
++            @Override
++            public void onBindViewHolder(RecyclerView.ViewHolder holder, int position) {
++                final MusicRowCell cell = (MusicRowCell) holder.itemView;
++                if (position == 0) {
++                    cell.setNew(getString(R.string.MusicTabNewPlaylist), false);
++                } else {
++                    final MusicLibrary.Playlist p = playlists.get(position - 1);
++                    cell.setPlaylist(p, MusicFormat.playlistLine(library, p), false);
++                }
++            }
++        });
++        list.setOnItemClickListener((view, position) -> {
++            dismiss();
++            if (position == 0) {
++                fragment.presentFragment(MusicEditPlaylistActivity.forNew(tracks));
++                return;
++            }
++            final MusicLibrary.Playlist p = playlists.get(position - 1);
++            final int added = library.addToPlaylist(p, tracks, MusicLibrary.ME);
++            BulletinFactory.of(fragment).createSimpleBulletin(R.raw.done, added == 0
++                ? LocaleController.formatString(R.string.MusicTabAlreadyIn, p.title)
++                : LocaleController.formatString(R.string.MusicTabAddedToPlaylist, p.title, LocaleController.formatPluralString("MusicTabSongsCount", added))).show();
++        });
++        setCustomView(list);
++    }
++
++    /** The list takes the finger; from its first row on, dragging down moves the sheet. */
++    @Override
++    protected boolean canDismissWithSwipe() {
++        return false;
++    }
++}
 diff --git a/TMessagesProj/src/main/java/org/telegram/ui/Music/MusicRowCell.java b/TMessagesProj/src/main/java/org/telegram/ui/Music/MusicRowCell.java
 new file mode 100644
-index 0000000..65b2730
+index 0000000..2a988e0
 --- /dev/null
 +++ b/TMessagesProj/src/main/java/org/telegram/ui/Music/MusicRowCell.java
-@@ -0,0 +1,126 @@
+@@ -0,0 +1,125 @@
 +/*
 + * Music tab concept for Telegram for Android.
 + * It is licensed under GNU GPL v. 2 or later, like the rest of the app.
@@ -13609,8 +14652,7 @@ index 0000000..65b2730
 +    }
 +
 +    public void setPlaylist(MusicLibrary.Playlist p, CharSequence sub, boolean divider) {
-+        image.setRoundRadius(dp(12));
-+        image.setImageDrawable(MusicArt.playlistCover(p, dp(12)));
++        MusicArt.setPlaylistCover(image, UserConfig.selectedAccount, p, 48, 12);
 +        set(p.title, sub, Theme.key_windowBackgroundWhiteBlackText, MusicLibrary.getInstance(UserConfig.selectedAccount).liveListeners(p), divider);
 +    }
 +
@@ -13658,10 +14700,10 @@ index 0000000..65b2730
 +}
 diff --git a/TMessagesProj/src/main/java/org/telegram/ui/Music/MusicStageArt.java b/TMessagesProj/src/main/java/org/telegram/ui/Music/MusicStageArt.java
 new file mode 100644
-index 0000000..2c539df
+index 0000000..fdd3d6d
 --- /dev/null
 +++ b/TMessagesProj/src/main/java/org/telegram/ui/Music/MusicStageArt.java
-@@ -0,0 +1,620 @@
+@@ -0,0 +1,743 @@
 +/*
 + * Music tab concept for Telegram for Android.
 + * It is licensed under GNU GPL v. 2 or later, like the rest of the app.
@@ -13677,6 +14719,7 @@ index 0000000..2c539df
 +import android.annotation.SuppressLint;
 +import android.content.Context;
 +import android.graphics.Bitmap;
++import android.graphics.BitmapFactory;
 +import android.graphics.BitmapShader;
 +import android.graphics.Canvas;
 +import android.graphics.Color;
@@ -13710,8 +14753,9 @@ index 0000000..2c539df
 +
 +/**
 + * The player's wallpaper: the playing song's cover across the whole width, from the top edge of the screen down to the
-+ * song's name, where it melts into a dark shade of its own colours that the controls stand on. While nothing plays it is
-+ * the playlist's own cover. It follows Telegram's profile photo opened wide: a picture first, words on top of it.
++ * song's name, where it melts into a dark shade of its own colours that the controls stand on. For a song without a
++ * cover, and while nothing plays, it is the playlist's profile picture. It follows Telegram's profile photo opened wide:
++ * a picture first, words on top of it.
 + * <p>
 + * White text stays readable on any cover: how dark the picture gets behind the header is worked out from the picture
 + * itself, so a dark cover keeps its colours and a white one is toned down just enough.
@@ -13730,8 +14774,10 @@ index 0000000..2c539df
 +    /** Pictures smaller than this would be a blur across the screen: they are shown sharp in the middle, on a soft copy. */
 +    private static final int MIN_SIDE = 200;
 +    private static final int FADE_MS = 380;
-+    /** How long to wait for a thumbnail before a drawn cover takes its place. */
++    /** How long to wait for a thumbnail before something else takes its place. */
 +    private static final int WAIT_MS = 600;
++    /** How long the picture before stays while the playlist's one is loaded, before its blurred preview comes up. */
++    private static final int PREVIEW_WAIT_MS = 250;
 +    /** How far under the words the picture is gone, and how far under the buttons the header's shade is, in dp. */
 +    private static final int MELT = 36;
 +    private static final int TOP_FADE = 84;
@@ -13740,7 +14786,7 @@ index 0000000..2c539df
 +    /** How far under the buttons the picture gets sharp, in dp. Behind the header it is soft. */
 +    private static final int SOFT = 28;
 +
-+    private static final LruCache<String, Picture> pictures = new LruCache<>(3);
++    private static final LruCache<String, Picture> pictures = new LruCache<>(4);
 +
 +    /** A cover made ready for the stage. */
 +    static final class Picture {
@@ -13800,12 +14846,19 @@ index 0000000..2c539df
 +
 +    private final int currentAccount;
 +    private final ImageReceiver thumbImage = new ImageReceiver(this);
-+    private final Runnable drawInstead = this::drawCover;
++    private final ImageReceiver photoImage = new ImageReceiver(this);
++    private final Runnable showInstead = this::showInstead;
++    private final Runnable showPreview = this::showPreview;
 +    private String wanted;
 +    private MusicLibrary.Track song;
 +    private MessageObject message;
-+    /** The song's picture is only its channel's logo: it gets a drawn cover. */
++    /** The song's picture is only its channel's logo: that is no cover. */
 +    private boolean stamped;
++    /** The playlist's profile picture, if it has one; and the one {@link #photoImage} loads. */
++    private MusicPhoto photo;
++    private MusicPhoto loading;
++    /** The song has no cover, or none yet: something else is shown in its place. */
++    private boolean instead;
 +    private Picture previous;
 +    private Picture current;
 +    private float fade = 1f;
@@ -13846,6 +14899,7 @@ index 0000000..2c539df
 +        emojiPaint.setTextAlign(Paint.Align.CENTER);
 +        setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
 +        thumbImage.setDelegate((receiver, set, thumb, memCache) -> onThumb(receiver, set && !thumb));
++        photoImage.setDelegate((receiver, set, thumb, memCache) -> onPhoto(receiver, set && !thumb));
 +    }
 +
 +    /** Told when a file turned out to have artwork, which rows can show too. */
@@ -13855,47 +14909,71 @@ index 0000000..2c539df
 +
 +    // ------------------------------------------------------------------ which picture
 +
-+    /** Shows a song's cover: the best at hand now, and better ones as they arrive. */
-+    void showSong(MusicLibrary.Track track, MessageObject messageObject) {
++    /** Shows a song's cover: the best at hand now, and better ones as they arrive. One without gets the playlist's picture. */
++    void showSong(MusicLibrary.Track track, MessageObject messageObject, MusicPhoto playlistPhoto) {
++        final boolean newPhoto = !MusicPhoto.same(photo, playlistPhoto);
 +        message = messageObject;
 +        song = track;
++        photo = playlistPhoto;
 +        if (track.key.equals(wanted)) {
++            if (newPhoto && instead) {
++                showInstead();
++            }
 +            return;
 +        }
 +        want(track.key);
 +        stamped = MusicLibrary.getInstance(currentAccount).hasStamp(messageObject);
 +        final Picture ready = pictures.get(track.key);
-+        if (ready != null && (!stamped || ready.quality == DRAWN)) {
++        if (ready != null && (ready.quality == DRAWN ? photo == null : !stamped)) {
++            instead = ready.quality == DRAWN;
 +            show(ready);
 +        } else if (stamped) {
-+            drawCover();
++            showInstead();
 +        }
 +        if (!stamped && (ready == null || ready.quality < FILE)) {
 +            lookIntoFile();
 +        }
 +    }
 +
-+    void showPlaylist(int hue1, int hue2, String emoji) {
-+        final String key = "playlist:" + hue1 + ":" + hue2 + ":" + emoji;
++    /** Nothing plays: the playlist's profile picture, or else its colours with its emoji on them. */
++    void showPlaylist(MusicLibrary.Playlist playlist, MusicPhoto playlistPhoto) {
 +        song = null;
 +        message = null;
++        photo = playlistPhoto;
++        final String key = photo != null ? photo.key : coverKey(playlist);
 +        if (key.equals(wanted)) {
 +            return;
 +        }
 +        want(key);
++        if (photo != null) {
++            showPhoto();
++        } else {
++            show(cover(playlist));
++        }
++    }
++
++    private static String coverKey(MusicLibrary.Playlist playlist) {
++        return "playlist:" + playlist.hue1 + ":" + playlist.hue2 + ":" + playlist.emoji;
++    }
++
++    private static Picture cover(MusicLibrary.Playlist playlist) {
++        final String key = coverKey(playlist);
 +        Picture picture = pictures.get(key);
 +        if (picture == null) {
 +            // Soft colours need few pixels, so it is there at once.
-+            picture = Picture.of(key, FILE, MusicCoverPainter.paintPlaylist(hue1, hue2, 256), emoji);
++            picture = Picture.of(key, FILE, MusicCoverPainter.paintPlaylist(playlist.hue1, playlist.hue2, 256), playlist.emoji);
 +            pictures.put(key, picture);
 +        }
-+        show(picture);
++        return picture;
 +    }
 +
 +    private void want(String key) {
 +        wanted = key;
++        instead = false;
 +        thumbImage.clearImage();
-+        AndroidUtilities.cancelRunOnUIThread(drawInstead);
++        photoImage.clearImage();
++        AndroidUtilities.cancelRunOnUIThread(showInstead);
++        AndroidUtilities.cancelRunOnUIThread(showPreview);
 +    }
 +
 +    private boolean shows(String key) {
@@ -13937,14 +15015,14 @@ index 0000000..2c539df
 +        final TLRPC.Document document = message == null ? null : message.getDocument();
 +        final TLRPC.PhotoSize thumb = MusicCovers.thumb(document, MAX_SIDE);
 +        if (thumb == null) {
-+            drawCover();
++            showInstead();
 +            return;
 +        }
 +        final Bitmap preview = shows(wanted) ? null : MusicCovers.preview(document);
 +        if (preview != null) {
 +            onPicture(Picture.of(wanted, PREVIEW, preview, null));
 +        } else {
-+            AndroidUtilities.runOnUIThread(drawInstead, WAIT_MS);
++            AndroidUtilities.runOnUIThread(showInstead, WAIT_MS);
 +        }
 +        thumbImage.setImage(ImageLocation.getForDocument(thumb, document), null, null, null, message, 0);
 +    }
@@ -13960,6 +15038,83 @@ index 0000000..2c539df
 +        if (copy != null) {
 +            Utilities.globalQueue.postRunnable(() -> {
 +                final Picture picture = Picture.of(key, THUMB, copy, null);
++                AndroidUtilities.runOnUIThread(() -> onPicture(picture));
++            });
++        }
++    }
++
++    /** What stands in for a song's cover: the playlist's profile picture, or a cover drawn for the song. */
++    private void showInstead() {
++        AndroidUtilities.cancelRunOnUIThread(showInstead);
++        if (song == null || shows(song.key) && current.quality > DRAWN) {
++            return;
++        }
++        instead = true;
++        if (photo != null) {
++            showPhoto();
++        } else {
++            drawCover();
++        }
++    }
++
++    /** The playlist's profile picture: from memory, from its file, or from Telegram. */
++    private void showPhoto() {
++        final MusicPhoto p = photo;
++        final Picture ready = pictures.get(p.key);
++        if (ready != null) {
++            show(ready);
++            if (ready.quality == FILE) {
++                return;
++            }
++        }
++        if (p.file != null) {
++            Utilities.globalQueue.postRunnable(() -> {
++                Picture made = null;
++                try {
++                    final Bitmap bitmap = BitmapFactory.decodeFile(p.file.getPath());
++                    made = bitmap == null ? null : Picture.of(p.key, FILE, bitmap, null);
++                } catch (Throwable e) {
++                    FileLog.e(e);
++                }
++                final Picture picture = made;
++                AndroidUtilities.runOnUIThread(() -> {
++                    if (picture != null) {
++                        onPicture(picture);
++                    } else if (MusicPhoto.same(photo, p) && !shows(p.key)) {
++                        show(cover(p.playlist));
++                    }
++                });
++            });
++            return;
++        }
++        if (ready == null) {
++            if (current == null) {
++                showPreview();
++            } else {
++                AndroidUtilities.runOnUIThread(showPreview, PREVIEW_WAIT_MS);
++            }
++        }
++        loading = p;
++        photoImage.setImage(p.big, null, null, null, p.chat, 0);
++    }
++
++    private void showPreview() {
++        if (photo != null && photo.preview != null) {
++            onPicture(Picture.of(photo.key, PREVIEW, photo.preview, null));
++        }
++    }
++
++    private void onPhoto(ImageReceiver receiver, boolean loaded) {
++        final Bitmap bitmap = loaded ? receiver.getBitmap() : null;
++        if (bitmap == null || bitmap.isRecycled()) {
++            return;
++        }
++        final String key = loading.key;
++        // The app may recycle its own copy.
++        final Bitmap copy = bitmap.copy(Bitmap.Config.ARGB_8888, false);
++        if (copy != null) {
++            Utilities.globalQueue.postRunnable(() -> {
++                final Picture picture = Picture.of(key, FILE, copy, null);
 +                AndroidUtilities.runOnUIThread(() -> onPicture(picture));
 +            });
 +        }
@@ -13982,9 +15137,16 @@ index 0000000..2c539df
 +        if (before == null || before.quality < picture.quality) {
 +            pictures.put(picture.key, picture);
 +        }
-+        if (picture.key.equals(wanted) && (!shows(wanted) || current.quality < picture.quality)) {
-+            AndroidUtilities.cancelRunOnUIThread(drawInstead);
-+            show(picture);
++        if (picture.key.equals(wanted)) {
++            if (picture.quality == DRAWN ? photo == null && !shows(wanted) : !shows(wanted) || current.quality < picture.quality) {
++                AndroidUtilities.cancelRunOnUIThread(showInstead);
++                show(picture);
++            }
++        } else if (instead && photo != null && picture.key.equals(photo.key)) {
++            // The playlist's picture, unless the song's own cover came first.
++            if (shows(wanted) ? current.quality == DRAWN : !shows(photo.key) || current.quality < picture.quality) {
++                show(picture);
++            }
 +        }
 +    }
 +
@@ -14031,6 +15193,7 @@ index 0000000..2c539df
 +    protected void onAttachedToWindow() {
 +        super.onAttachedToWindow();
 +        thumbImage.onAttachedToWindow();
++        photoImage.onAttachedToWindow();
 +        NotificationCenter.getInstance(currentAccount).addObserver(this, NotificationCenter.fileLoaded);
 +    }
 +
@@ -14038,8 +15201,10 @@ index 0000000..2c539df
 +    protected void onDetachedFromWindow() {
 +        super.onDetachedFromWindow();
 +        thumbImage.onDetachedFromWindow();
++        photoImage.onDetachedFromWindow();
 +        NotificationCenter.getInstance(currentAccount).removeObserver(this, NotificationCenter.fileLoaded);
-+        AndroidUtilities.cancelRunOnUIThread(drawInstead);
++        AndroidUtilities.cancelRunOnUIThread(showInstead);
++        AndroidUtilities.cancelRunOnUIThread(showPreview);
 +    }
 +
 +    @Override
@@ -14284,10 +15449,10 @@ index 0000000..2c539df
 +}
 diff --git a/TMessagesProj/src/main/java/org/telegram/ui/Music/MusicTrackCell.java b/TMessagesProj/src/main/java/org/telegram/ui/Music/MusicTrackCell.java
 new file mode 100644
-index 0000000..4006703
+index 0000000..10e5f5a
 --- /dev/null
 +++ b/TMessagesProj/src/main/java/org/telegram/ui/Music/MusicTrackCell.java
-@@ -0,0 +1,347 @@
+@@ -0,0 +1,348 @@
 +/*
 + * Music tab concept for Telegram for Android.
 + * It is licensed under GNU GPL v. 2 or later, like the rest of the app.
@@ -14440,10 +15605,11 @@ index 0000000..4006703
 +    }
 +
 +    /**
++     * @param playlist  the playlist this is a row of, whose picture stands in for a missing cover; or null
 +     * @param subtitle  artist, or artist and who added the song
 +     * @param addedBy   shows that member's avatar before the subtitle, 0 for none
 +     */
-+    public void set(MusicLibrary.Track track, MessageObject messageObject, CharSequence subtitle, long addedBy, boolean divider) {
++    public void set(MusicLibrary.Track track, MessageObject messageObject, MusicLibrary.Playlist playlist, CharSequence subtitle, long addedBy, boolean divider) {
 +        titleView.setText(track == null ? "" : (TextUtils.isEmpty(track.title) ? LocaleController.getString(R.string.AudioUnknownTitle) : track.title));
 +        subtitleView.setText(subtitle);
 +        if (byAvatar != null && (addedBy == 0 || byAvatar.userId != addedBy)) {
@@ -14468,7 +15634,7 @@ index 0000000..4006703
 +        } else {
 +            subtitleView.setCompoundDrawables(null, null, null, null);
 +        }
-+        MusicArt.setTrackCover(cover, track, messageObject, 44, 12);
++        MusicArt.setTrackCover(cover, track, messageObject, playlist, 44, 12);
 +        needDivider = divider;
 +        updateRightPadding();
 +        setWillNotDraw(!divider && !highlighted && !current);
@@ -14636,10 +15802,10 @@ index 0000000..4006703
 +    }
 +}
 diff --git a/TMessagesProj/src/main/res/values/strings.xml b/TMessagesProj/src/main/res/values/strings.xml
-index da8c1b7..e3ec779 100644
+index da8c1b7..9268053 100644
 --- a/TMessagesProj/src/main/res/values/strings.xml
 +++ b/TMessagesProj/src/main/res/values/strings.xml
-@@ -12175,4 +12175,161 @@
+@@ -12175,4 +12175,168 @@
      <string name="AdsInfoCompactLaunchTitle">Easy to Launch</string>
      <string name="AdsInfoCompactLaunchText">Anyone can launch ads — even with minimal budgets.</string>
      <string name="AdsInfoCompactButton">Launch your Ad</string>
@@ -14713,7 +15879,16 @@ index da8c1b7..e3ec779 100644
 +    <string name="MusicTabNewPlaylist">New playlist</string>
 +    <string name="MusicTabPlaylistName">Playlist name</string>
 +    <string name="MusicTabUntitled">My playlist</string>
++    <string name="MusicTabCover">Emoji and color</string>
 +    <string name="MusicTabColorN">Color %1$d</string>
++    <string name="MusicTabSetPhoto">Set photo</string>
++    <string name="MusicTabSetNewPhoto">Set new photo</string>
++    <string name="MusicTabRemovePhoto">Remove photo</string>
++    <string name="MusicTabPhotoFailed">Couldn\'t upload the photo. Check your connection and try again.</string>
++    <string name="MusicTabPhotoNoAnswer">No answer from Telegram yet. The photo may still change in a while.</string>
++    <string name="MusicTabPhotoHint">Songs without a cover of their own show the playlist\'s photo.</string>
++    <string name="MusicTabSharedPhotoHint">The name and photo are the group\'s too, so everyone in it sees a change.</string>
++    <string name="MusicTabUnsavedText">You changed the playlist. Save the changes?</string>
 +    <string name="MusicTabAddToPlaylist">Add to playlist</string>
 +    <string name="MusicTabAddedToPlaylist">Added to %1$s: %2$s</string>
 +    <string name="MusicTabAlreadyIn">Already in %1$s</string>
@@ -14726,10 +15901,6 @@ index da8c1b7..e3ec779 100644
 +    <string name="MusicTabRemoveFromPlaylist">Remove from playlist</string>
 +    <string name="MusicTabRemovedFrom">Removed «%1$s»</string>
 +    <string name="MusicTabFromChats">Chats and channels</string>
-+    <string name="MusicTabFromFriends">Shared by friends</string>
-+    <string name="MusicTabFromFriendLine">%1$s, from %2$s</string>
-+    <string name="MusicTabNoFriendSongs">No music from friends yet. Songs friends send you in chats show up here.</string>
-+    <string name="MusicTabAddedFromFriends">Added to Music: %1$s shared by friends</string>
 +    <string name="MusicTabFromPhone">Files on this phone</string>
 +    <string name="MusicTabFromMusic">From your Music</string>
 +    <string name="MusicTabAddSongsTo">Add songs to %1$s</string>
@@ -14759,7 +15930,7 @@ index da8c1b7..e3ec779 100644
 +    <string name="MusicTabNewerApp">Someone here has a newer version of the app. Update yours, so you all hear the same songs.</string>
 +    <string name="MusicTabStartedSession">Listening together. Members can join you.</string>
 +    <string name="MusicTabNowOnYourOwn">You\'re listening on your own. The others go on.</string>
-+    <string name="MusicTabRename">Rename</string>
++    <string name="MusicTabEditPlaylist">Edit playlist</string>
 +    <string name="MusicTabDeletePlaylist">Delete playlist</string>
 +    <string name="MusicTabPlaylistDeleted">Deleted %1$s</string>
 +    <string name="MusicTabRemoteAdded">%1$s added «%2$s»</string>
@@ -14772,6 +15943,8 @@ index da8c1b7..e3ec779 100644
 +    <string name="MusicTabShareToGroup">Share to a group</string>
 +    <string name="MusicTabShareToGroupShort">Share to group</string>
 +    <string name="MusicTabShareToGroupText">Post %2$s to **%1$s**? The group becomes the playlist: its members can add songs, change the order and listen together.</string>
++    <string name="MusicTabTakesGroupPhoto">The playlist takes the group\'s photo.</string>
++    <string name="MusicTabGroupTakesPhoto">The group gets the playlist\'s photo.</string>
 +    <string name="MusicTabSharedTo">Shared to %1$s</string>
 +    <string name="MusicTabGroupHasPlaylist">This group already has the playlist %1$s.</string>
 +    <string name="MusicTabShareFailed">Couldn\'t share the playlist. Try again.</string>
@@ -14790,7 +15963,7 @@ index da8c1b7..e3ec779 100644
 +    <string name="MusicTabHeldLine">Paused on this phone. The others go on.</string>
 +    <string name="MusicTabRemoveShared">Remove from Music</string>
 +    <string name="MusicTabSharedRemoved">Removed %1$s from Music. The group chat stays.</string>
-+    <string name="MusicTabOnlyAdminsRename">Only the group\'s admins can rename a shared playlist.</string>
++    <string name="MusicTabOnlyAdminsEdit">Only the group\'s admins can change a shared playlist\'s name and photo.</string>
 +    <string name="MusicTabGroupAbout">A shared playlist. Forward songs here to add them; the Music tab keeps the order and Listening Together.</string>
 +    <string name="MusicTabCardText">A shared playlist: everyone here can add songs, change the order and listen together in the Music tab.</string>
 +    <string name="MusicTabOrderText">Changed the order of the songs</string>
@@ -14803,10 +15976,10 @@ index da8c1b7..e3ec779 100644
  </resources>
 diff --git a/TMessagesProj/src/test/java/org/telegram/messenger/music/MusicCloudTest.java b/TMessagesProj/src/test/java/org/telegram/messenger/music/MusicCloudTest.java
 new file mode 100644
-index 0000000..6f5d457
+index 0000000..83291bb
 --- /dev/null
 +++ b/TMessagesProj/src/test/java/org/telegram/messenger/music/MusicCloudTest.java
-@@ -0,0 +1,196 @@
+@@ -0,0 +1,216 @@
 +/*
 + * Music tab concept for Telegram for Android.
 + * It is licensed under GNU GPL v. 2 or later, like the rest of the app.
@@ -14967,15 +16140,35 @@ index 0000000..6f5d457
 +    }
 +
 +    @Test
++    public void aNewNameKeepsTheGroupsWayOfNaming() {
++        assertEquals("🚗 Long drive", MusicCloud.groupName("🎵 Road trip", "Long drive", "🚗", false));
++        assertEquals("a group the user picked, without an emoji in its name", "Long drive", MusicCloud.groupName("Road trip", "Long drive", "🚗", false));
++        assertEquals("the emoji changed and has no other place", "🚗 Road trip", MusicCloud.groupName("Road trip", "Road trip", "🚗", true));
++        assertEquals("nothing changed", "🎵 Road trip", MusicCloud.groupName("🎵 Road trip", "Road trip", "🎵", false));
++        // What a phone writes, every phone reads back the same.
++        final String[] parts = MusicLibrary.splitTitle(MusicCloud.groupName("🎵 Road trip", "Long drive", "🚗", false));
++        assertArrayEquals(new String[]{"🚗", "Long drive"}, parts);
++    }
++
++    @Test
++    public void triesAPhotoAgainUnlessItWasRefused() {
++        assertTrue("PHOTO_INVALID_DIMENSIONS", MusicCloud.isRefusal(400));
++        assertTrue("CHAT_ADMIN_REQUIRED", MusicCloud.isRefusal(403));
++        assertFalse("FLOOD_WAIT", MusicCloud.isRefusal(420));
++        assertFalse("trouble on Telegram's side", MusicCloud.isRefusal(500));
++        assertFalse("no connection", MusicCloud.isRefusal(-1000));
++    }
++
++    @Test
 +    public void readsArtistAndTitleFromChannelCaptions() {
 +        final MusicLibrary.Track track = new MusicLibrary.Track();
-+        track.title = "SHUKRI JAMAL";
-+        track.performer = "Join @New_Afaan_oromo_music Telegram channel for more musics";
-+        final String caption = "👤 Artist: SHUKRI JAMAL\n🎧 Title: BAAZUQAA\n💾 Size: 4.8MB\n@New_Afaan_oromo_music ⬅️ JOIN & SHARE";
++        track.title = "MIDNIGHT ATLAS";
++        track.performer = "Join @Example_music_channel Telegram channel for more musics";
++        final String caption = "👤 Artist: MIDNIGHT ATLAS\n🎧 Title: LOW TIDE\n💾 Size: 4.8MB\n@Example_music_channel ⬅️ JOIN & SHARE";
 +        assertTrue(MusicLibrary.applyCaptionTags(track, caption));
-+        assertEquals("SHUKRI JAMAL", track.performer);
-+        assertEquals("BAAZUQAA", track.title);
-+        assertEquals("SHUKRI JAMAL", track.artistName());
++        assertEquals("MIDNIGHT ATLAS", track.performer);
++        assertEquals("LOW TIDE", track.title);
++        assertEquals("MIDNIGHT ATLAS", track.artistName());
 +
 +        // Real tags win over the caption, and a caption without an artist changes nothing.
 +        final MusicLibrary.Track tagged = new MusicLibrary.Track();
@@ -14991,24 +16184,24 @@ index 0000000..6f5d457
 +
 +    @Test
 +    public void cleansChannelAdsFromArtists() {
-+        assertNull(MusicLibrary.cleanArtist("Join @New_Afaan_oromo_music Telegram channel"));
++        assertNull(MusicLibrary.cleanArtist("Join @Example_music_channel Telegram channel"));
 +        assertNull(MusicLibrary.cleanArtist("t.me/somechannel"));
 +        assertNull(MusicLibrary.cleanArtist("  "));
 +        assertNull(MusicLibrary.cleanArtist(null));
 +        // Android's placeholder for a file without an artist is no artist.
 +        assertNull(MusicLibrary.cleanArtist("<unknown>"));
 +        assertNull(MusicLibrary.cleanArtist("Unknown"));
-+        assertEquals("Maal Mallisa", MusicLibrary.cleanArtist("Maal Mallisa @B2mvcd"));
++        assertEquals("Glass Harbor", MusicLibrary.cleanArtist("Glass Harbor @abc123"));
 +        assertEquals("Nova Lane", MusicLibrary.cleanArtist("Nova Lane"));
-+        assertEquals("Ali Birra", MusicLibrary.cleanArtist(" Ali Birra "));
++        assertEquals("Velvet Static", MusicLibrary.cleanArtist(" Velvet Static "));
 +    }
 +}
 diff --git a/TMessagesProj/src/test/java/org/telegram/messenger/music/MusicLibraryTest.java b/TMessagesProj/src/test/java/org/telegram/messenger/music/MusicLibraryTest.java
 new file mode 100644
-index 0000000..0e8e87f
+index 0000000..19e8bd6
 --- /dev/null
 +++ b/TMessagesProj/src/test/java/org/telegram/messenger/music/MusicLibraryTest.java
-@@ -0,0 +1,215 @@
+@@ -0,0 +1,258 @@
 +/*
 + * Music tab concept for Telegram for Android.
 + * It is licensed under GNU GPL v. 2 or later, like the rest of the app.
@@ -15018,6 +16211,7 @@ index 0000000..0e8e87f
 +
 +import static org.junit.Assert.assertEquals;
 +import static org.junit.Assert.assertFalse;
++import static org.junit.Assert.assertNull;
 +import static org.junit.Assert.assertTrue;
 +
 +import org.junit.Test;
@@ -15027,7 +16221,7 @@ index 0000000..0e8e87f
 +import java.util.Collections;
 +import java.util.List;
 +
-+/** The order of a playlist's songs: moved on this phone, and while a playlist is being shared to a group. */
++/** A playlist's songs in their order, on this phone and while it is being shared to a group, and its picture and name. */
 +public class MusicLibraryTest {
 +
 +    private static MusicLibrary.Item item(String name, String rank, int messageId) {
@@ -15076,10 +16270,10 @@ index 0000000..0e8e87f
 +
 +    @Test
 +    public void aLogoOnSongsBySeveralArtistsIsNoCover() {
-+        assertTrue(isStamp(song("Ab Prince", "One", null, 7), song("Keol Negasa", "Two", null, 7), song("Shukri Jamal", "Three", null, 7)));
++        assertTrue(isStamp(song("Alicia", "One", null, 7), song("Kairo", "Two", null, 7), song("Nova Lane", "Three", null, 7)));
 +        // Too few to tell.
-+        assertFalse(isStamp(song("Ab Prince", "One", null, 7), song("Keol Negasa", "Two", null, 7), song("Shukri Jamal", "Three", null, 8)));
-+        assertFalse(isStamp(song("Ab Prince", "One", null, 7), song("Ab Prince", "Two", null, 7), song("ab prince ", "Three", null, 7)));
++        assertFalse(isStamp(song("Alicia", "One", null, 7), song("Kairo", "Two", null, 7), song("Nova Lane", "Three", null, 8)));
++        assertFalse(isStamp(song("Alicia", "One", null, 7), song("Alicia", "Two", null, 7), song("alicia ", "Three", null, 7)));
 +        // No picture at all is nobody's stamp.
 +        assertTrue(MusicLibrary.findStamps(Arrays.asList(song("A", "1", null, 0), song("B", "2", null, 0), song("C", "3", null, 0))).isEmpty());
 +        // An ad in the artist's place, on every song: the picture is the channel's too.
@@ -15210,6 +16404,48 @@ index 0000000..0e8e87f
 +        assertTrue("a song waits to be posted", p.isUnfinished());
 +        find(p, "b").refused = true;
 +        assertFalse("a refused song waits for the user", p.isUnfinished());
++        p.photo = "ph_1.jpg";
++        p.photoPending = true;
++        assertTrue("the group is still to get the playlist's picture", p.isUnfinished());
++    }
++
++    @Test
++    public void aSharedPlaylistShowsItsGroupsPhoto() {
++        assertEquals(MusicLibrary.PICTURE_COVER, MusicLibrary.pictureKind(false, false, false, false));
++        assertEquals(MusicLibrary.PICTURE_OWN, MusicLibrary.pictureKind(false, true, false, false));
++        assertEquals(MusicLibrary.PICTURE_GROUP, MusicLibrary.pictureKind(true, false, false, true));
++        assertEquals("the photo was taken away in the group", MusicLibrary.PICTURE_COVER, MusicLibrary.pictureKind(true, false, false, false));
++        assertEquals("its own picture is on its way to the group", MusicLibrary.PICTURE_OWN, MusicLibrary.pictureKind(true, true, true, false));
++        assertEquals("a picture left from before counts for nothing", MusicLibrary.PICTURE_GROUP, MusicLibrary.pictureKind(true, true, false, true));
++    }
++
++    @Test
++    public void onlyPicturesNoPlaylistHasAreDeleted() {
++        final MusicLibrary.Playlist sunset = playlist("a");
++        sunset.photo = "ph_1.jpg";
++        final MusicLibrary.Playlist lost = playlist("a");
++        lost.photo = "ph_2.jpg";
++        lost.photoPending = true;
++        final MusicLibrary.Playlist plain = playlist("a");
++        final List<MusicLibrary.Playlist> all = Arrays.asList(sunset, lost, plain);
++        assertEquals(Collections.singletonList("ph_3.jpg"), MusicLibrary.matchPhotos(all, new String[]{"ph_1.jpg", "ph_3.jpg"}));
++        assertEquals("ph_1.jpg", sunset.photo);
++        assertNull("its file is gone", lost.photo);
++        assertFalse(lost.photoPending);
++        assertNull(plain.photo);
++        // No folder: there never was a picture, or they are all gone.
++        assertTrue(MusicLibrary.matchPhotos(all, null).isEmpty());
++        assertNull(sunset.photo);
++    }
++
++    @Test
++    public void theEmojiInTheGroupsNameCounts() {
++        assertEquals("the name's, which every admin can change", "🚗", MusicLibrary.sharedEmoji("🚗 Road trip", "🎉", "🎵"));
++        assertEquals("the card's, for a name without one", "🎉", MusicLibrary.sharedEmoji("Road trip", "🎉", "🎵"));
++        assertEquals("no card was read yet", "🎵", MusicLibrary.sharedEmoji("Road trip", null, "🎵"));
++        assertEquals("🎵", MusicLibrary.sharedEmoji("Road trip", "", "🎵"));
++        assertEquals("🎵", MusicLibrary.sharedEmoji(null, null, "🎵"));
++        assertEquals("a number is no emoji", "🎵", MusicLibrary.sharedEmoji("90s hits", null, "🎵"));
 +    }
 +
 +    @Test

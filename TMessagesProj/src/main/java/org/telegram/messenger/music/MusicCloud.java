@@ -13,6 +13,7 @@ import android.text.TextUtils;
 import org.telegram.messenger.AndroidUtilities;
 import org.telegram.messenger.BuildVars;
 import org.telegram.messenger.ChatObject;
+import org.telegram.messenger.FileLoader;
 import org.telegram.messenger.FileLog;
 import org.telegram.messenger.LocaleController;
 import org.telegram.messenger.MessageObject;
@@ -40,12 +41,13 @@ import java.util.List;
 /**
  * Shared playlists on today's Telegram, with no new server API.
  * <p>
- * A shared playlist lives in a group chat. The playlist's members are the group's members, and its songs are the
- * group's music: every song posted to the group is in the playlist, so a member can add one from any Telegram app by
+ * A shared playlist lives in a group chat. The playlist's name, picture and members are the group's, and its songs are
+ * the group's music: every song posted to the group is in the playlist, so a member can add one from any Telegram app by
  * forwarding it there. A group has no field for the rest, so the Music tab keeps three kinds of small control
  * messages in it, sent once and then edited in place:
  * <ul>
- * <li>the card, pinned: it marks the group as a playlist and holds its emoji and colours;</li>
+ * <li>the card, pinned: it marks the group as a playlist and holds its colours, and its emoji for a group whose name has
+ * none;</li>
  * <li>the order: each member who reorders keeps one message with the whole order, and the newest one wins;</li>
  * <li>Listening Together: the host keeps one message with the session clock (song, position, playing, time), and
  * listeners react to it with {@link #PRESENCE} to show they are in.</li>
@@ -280,6 +282,9 @@ public class MusicCloud implements NotificationCenter.NotificationCenterDelegate
         final HashMap<Long, Control> lives = new HashMap<>();
         Control card;
         boolean sendingCard;
+        boolean sendingPhoto;
+        /** The group's photo as the screens were last told, 0 for none. */
+        long photoId;
         long lastRefresh;
         boolean refreshing;
         /** Something changed while the group was being read: it is read once more. */
@@ -423,11 +428,18 @@ public class MusicCloud implements NotificationCenter.NotificationCenterDelegate
         }
     }
 
-    /** Names and photos of the shared playlists' people, from the phone's storage: Telegram keeps only those of open chats in memory. */
+    /**
+     * The shared playlists' groups, whose photos are their pictures, and the names and photos of the people in them, from
+     * the phone's storage: Telegram keeps only those of open chats in memory.
+     */
     private void loadPeople() {
         final HashSet<Long> unknown = new HashSet<>();
+        final ArrayList<Long> groups = new ArrayList<>();
         for (MusicLibrary.Playlist p : library.getPlaylists()) {
             if (p.isShared()) {
+                if (getChat(p) == null) {
+                    groups.add(p.chatId);
+                }
                 unknown.addAll(p.memberIds);
                 for (MusicLibrary.Item item : p.items) {
                     unknown.add(item.addedBy);
@@ -440,14 +452,16 @@ public class MusicCloud implements NotificationCenter.NotificationCenterDelegate
                 ids.add(id);
             }
         }
-        if (ids.isEmpty()) {
+        if (ids.isEmpty() && groups.isEmpty()) {
             return;
         }
         final MessagesStorage storage = MessagesStorage.getInstance(currentAccount);
         storage.getStorageQueue().postRunnable(() -> {
-            final ArrayList<TLRPC.User> users = storage.getUsers(ids);
+            final ArrayList<TLRPC.User> users = ids.isEmpty() ? new ArrayList<>() : storage.getUsers(ids);
+            final ArrayList<TLRPC.Chat> chats = groups.isEmpty() ? new ArrayList<>() : storage.getChats(groups);
             AndroidUtilities.runOnUIThread(() -> {
                 mc().putUsers(users, true);
+                mc().putChats(chats, true);
                 for (MusicLibrary.Playlist p : new ArrayList<>(library.getPlaylists())) {
                     if (p.isShared()) {
                         notifySession(p);
@@ -627,6 +641,7 @@ public class MusicCloud implements NotificationCenter.NotificationCenterDelegate
             allowMembersToInvite(chat);
             sendCard(p, sent -> {
                 // Without a card (no connection just then) it is sent again when the group is read next.
+                sendPhoto(p);
                 postWaiting(p);
                 done.run(null);
             });
@@ -643,6 +658,7 @@ public class MusicCloud implements NotificationCenter.NotificationCenterDelegate
         library.makeShared(p, chatId);
         sendCard(p, sent -> {
             if (sent) {
+                sendPhoto(p);
                 postWaiting(p);
                 done.run(null);
             } else {
@@ -820,21 +836,169 @@ public class MusicCloud implements NotificationCenter.NotificationCenterDelegate
         mc().deleteMessages(ids, null, null, -p.chatId, 0, true, 0);
     }
 
-    public boolean canRename(MusicLibrary.Playlist p) {
+    // ------------------------------------------------------------------ name and picture
+
+    /** Whether this user may change a playlist's name and picture. A shared one's are its group's, with the group's rules. */
+    public boolean canEdit(MusicLibrary.Playlist p) {
+        if (p == null || !p.isShared()) {
+            return p != null;
+        }
         final TLRPC.Chat chat = getChat(p);
         return chat != null && ChatObject.canChangeChatInfo(chat);
     }
 
-    public void rename(MusicLibrary.Playlist p, String title) {
-        if (!canRename(p)) {
+    /** Whether this user may change a playlist's colours. A shared one's are on its card, which only its author can edit. */
+    public boolean canColor(MusicLibrary.Playlist p) {
+        if (p == null || !p.isShared()) {
+            return p != null;
+        }
+        final Control card = runtime(p.chatId).card;
+        return card != null && card.messageId != 0 && card.fromId == me();
+    }
+
+    /** Gives a playlist a new name, emoji and colours. For a shared one the group is renamed. */
+    public void edit(MusicLibrary.Playlist p, String title, String emoji, int hue1, int hue2) {
+        if (!canEdit(p) || TextUtils.isEmpty(title)) {
             return;
         }
-        final String name = (TextUtils.isEmpty(p.emoji) ? "🎵" : p.emoji) + " " + title.trim();
-        mc().changeChatTitle(p.chatId, name);
-        // The pinned card says the name too. Only its author can change it.
-        final Control card = runtime(p.chatId).card;
-        if (card != null && card.messageId != 0 && card.fromId == me()) {
-            editControl(p.chatId, card.messageId, cardText(name), 0, name.length(), cardQuery(p), bold(name.length()), null);
+        if (!p.isShared()) {
+            library.editPlaylist(p, title, emoji, hue1, hue2);
+            return;
+        }
+        final TLRPC.Chat chat = getChat(p);
+        final boolean ownCard = canColor(p);
+        final String name = groupName(chat.title, title.trim(), emoji, !ownCard && !emoji.equals(p.emoji));
+        if (!name.equals(chat.title)) {
+            mc().changeChatTitle(p.chatId, name);
+        }
+        if (ownCard) {
+            library.applyCard(p, name, emoji, hue1, hue2);
+            final String shown = emoji + " " + title.trim();
+            editControl(p.chatId, runtime(p.chatId).card.messageId, cardText(shown), 0, shown.length(), cardQuery(p), bold(shown.length()), null);
+        }
+    }
+
+    /**
+     * The group's name for a playlist's name and emoji. The emoji is part of it in the groups the Music tab makes; a group
+     * the user picked may have none in its name, and gets none unless there is no other place for it.
+     */
+    static String groupName(String before, String title, String emoji, boolean needsEmoji) {
+        return needsEmoji || MusicLibrary.splitTitle(before)[0] != null ? emoji + " " + title : title;
+    }
+
+    /**
+     * The picture a playlist had on this phone becomes its group's photo, which is its picture for everyone from then on.
+     * A group that has a photo keeps it. Without a connection this is tried again when the group is read next.
+     */
+    private void sendPhoto(MusicLibrary.Playlist p) {
+        final Runtime rt = runtime(p.chatId);
+        final TLRPC.Chat chat = getChat(p);
+        if (!p.photoPending || rt.sendingPhoto || chat == null) {
+            return;
+        }
+        if (ChatObject.hasPhoto(chat) || !ChatObject.canChangeChatInfo(chat)) {
+            library.dropPhoto(p);
+            return;
+        }
+        rt.sendingPhoto = true;
+        final File photo = library.photoFile(p);
+        // Telegram uploads nothing from the app's own folder: it goes out from the cache.
+        final File copy = new File(FileLoader.getDirectory(FileLoader.MEDIA_DIR_CACHE), photo.getName());
+        Utilities.globalQueue.postRunnable(() -> {
+            final boolean copied = AndroidUtilities.copyFileSafe(photo, copy);
+            AndroidUtilities.runOnUIThread(() -> {
+                if (!copied) {
+                    rt.sendingPhoto = false;
+                    return;
+                }
+                FileLoader.getInstance(currentAccount).uploadFile(copy.getPath(), uploaded -> {
+                    // The picture can be taken away, or another one set, while it is on its way.
+                    if (uploaded == null || !p.photoPending) {
+                        rt.sendingPhoto = false;
+                        copy.delete();
+                    } else {
+                        sendPhoto(p, chat, uploaded, copy);
+                    }
+                });
+            });
+        });
+    }
+
+    private void sendPhoto(MusicLibrary.Playlist p, TLRPC.Chat chat, TLRPC.InputFile uploaded, File copy) {
+        final Runtime rt = runtime(chat.id);
+        final TLRPC.TL_inputChatUploadedPhoto photo = new TLRPC.TL_inputChatUploadedPhoto();
+        photo.flags |= 1;
+        photo.file = uploaded;
+        final TLObject request;
+        if (ChatObject.isChannel(chat)) {
+            final TLRPC.TL_channels_editPhoto req = new TLRPC.TL_channels_editPhoto();
+            req.channel = mc().getInputChannel(chat.id);
+            req.photo = photo;
+            request = req;
+        } else {
+            final TLRPC.TL_messages_editChatPhoto req = new TLRPC.TL_messages_editChatPhoto();
+            req.chat_id = chat.id;
+            req.photo = photo;
+            request = req;
+        }
+        cm().sendRequest(request, (res, err) -> AndroidUtilities.runOnUIThread(() -> {
+            if (res instanceof TLRPC.Updates) {
+                final TLRPC.Updates updates = (TLRPC.Updates) res;
+                mc().putChats(updates.chats, false);
+                mc().processUpdates(updates, false);
+                final TLRPC.ChatPhoto now = ChatObject.getPhoto(mc().getChat(chat.id));
+                if (now != null && now.photo_big != null) {
+                    // It is this very picture, so it need not be loaded.
+                    copy.renameTo(FileLoader.getInstance(currentAccount).getPathToAttach(now.photo_big, true));
+                }
+            } else {
+                copy.delete();
+                if (err != null) {
+                    FileLog.e("music: group photo failed " + err.text);
+                }
+            }
+            rt.sendingPhoto = false;
+            if (p.photoPending && (res instanceof TLRPC.Updates || err != null && isRefusal(err.code))) {
+                library.dropPhoto(p);
+            }
+        }));
+    }
+
+    /** Takes a shared playlist's picture away. It is the group's photo, so it goes for everyone. */
+    public void removePhoto(MusicLibrary.Playlist p) {
+        if (!p.isShared() || !canEdit(p)) {
+            return;
+        }
+        if (p.photoPending) {
+            library.dropPhoto(p);
+        }
+        if (ChatObject.hasPhoto(getChat(p))) {
+            mc().changeChatAvatar(p.chatId, null, null, null, null, 0, null, null, null, null);
+        }
+    }
+
+    /** Whether asking again would bring the same answer; not so for a wait or trouble on Telegram's side. */
+    static boolean isRefusal(int errorCode) {
+        return errorCode >= 400 && errorCode < 420;
+    }
+
+    /** Tells the screens when a group got another photo, in the Music tab or in its chat: it is its playlist's picture. */
+    private void checkPhotos() {
+        for (MusicLibrary.Playlist p : library.getPlaylists()) {
+            final TLRPC.Chat chat = getChat(p);
+            if (chat == null) {
+                continue;
+            }
+            final Runtime rt = runtime(chat.id);
+            final long photoId = ChatObject.hasPhoto(chat) ? chat.photo.photo_id : 0;
+            if (photoId != 0 && p.photoPending && !rt.sendingPhoto) {
+                // The group got one before the playlist's own was sent.
+                library.dropPhoto(p);
+            }
+            if (rt.photoId != photoId) {
+                rt.photoId = photoId;
+                notifySession(p);
+            }
         }
     }
 
@@ -1521,6 +1685,7 @@ public class MusicCloud implements NotificationCenter.NotificationCenterDelegate
                     }
                 }
                 maybeAllowInvites(p);
+                sendPhoto(p);
                 notifySession(p);
                 final Runtime rt = runtime(p.chatId);
                 if (p.cardPending && rt.card == null && !rt.sendingCard) {
@@ -1706,7 +1871,8 @@ public class MusicCloud implements NotificationCenter.NotificationCenterDelegate
                 p.cardPending = false;
                 if (rt.card == null || c.messageId >= rt.card.messageId) {
                     rt.card = c;
-                    library.applyCard(p, c.emoji, c.hue1, c.hue2);
+                    final TLRPC.Chat chat = getChat(p);
+                    library.applyCard(p, chat == null ? groupTitle(p) : chat.title, c.emoji, c.hue1, c.hue2);
                 }
                 break;
             case Control.ORDER:
@@ -1779,13 +1945,19 @@ public class MusicCloud implements NotificationCenter.NotificationCenterDelegate
             posting.onSendError((Integer) args[0]);
         } else if (id == NotificationCenter.updateInterfaces) {
             final int mask = (Integer) args[0];
-            if ((mask & MessagesController.UPDATE_MASK_CHAT_NAME) != 0) {
+            final boolean name = (mask & MessagesController.UPDATE_MASK_CHAT_NAME) != 0;
+            if (name) {
                 for (MusicLibrary.Playlist p : library.getPlaylists()) {
                     final TLRPC.Chat chat = getChat(p);
                     if (chat != null) {
                         library.applyChatTitle(p, chat.title);
                     }
                 }
+            }
+            // That a photo is gone comes as a new name does. When it was removed here, the notice about a photo comes too,
+            // but before the group has none.
+            if (name || (mask & (MessagesController.UPDATE_MASK_AVATAR | MessagesController.UPDATE_MASK_CHAT_AVATAR)) != 0) {
+                checkPhotos();
             }
         }
     }

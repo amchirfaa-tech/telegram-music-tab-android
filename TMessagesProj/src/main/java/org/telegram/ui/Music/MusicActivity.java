@@ -34,7 +34,6 @@ import androidx.recyclerview.widget.RecyclerView;
 
 import org.telegram.messenger.AndroidUtilities;
 import org.telegram.messenger.LocaleController;
-import org.telegram.messenger.MediaController;
 import org.telegram.messenger.MessageObject;
 import org.telegram.messenger.R;
 import org.telegram.messenger.music.MusicLibrary;
@@ -53,6 +52,7 @@ import org.telegram.ui.Cells.TextInfoPrivacyCell;
 import org.telegram.ui.ChatActivity;
 import org.telegram.ui.Components.AudioPlayerAlert;
 import org.telegram.ui.Components.BackupImageView;
+import org.telegram.ui.Components.Bulletin;
 import org.telegram.ui.Components.BulletinFactory;
 import org.telegram.ui.Components.ItemOptions;
 import org.telegram.ui.Components.LayoutHelper;
@@ -151,6 +151,13 @@ public class MusicActivity extends BaseFragment implements MainTabsActivity.TabF
         player.addListener(this);
         cloud.addListener(this);
         cloud.start();
+        // Messages show above the tabs and the mini player.
+        Bulletin.addDelegate(this, new Bulletin.Delegate() {
+            @Override
+            public int getBottomOffset(int tag) {
+                return navigationBarHeight + tabsHeight() + getMiniPlayerSpace();
+            }
+        });
         return super.onFragmentCreate();
     }
 
@@ -160,6 +167,7 @@ public class MusicActivity extends BaseFragment implements MainTabsActivity.TabF
         player.removeListener(this);
         cloud.removeListener(this);
         AndroidUtilities.cancelRunOnUIThread(updateRowsRunnable);
+        Bulletin.removeDelegate(this);
         super.onFragmentDestroy();
     }
 
@@ -223,7 +231,7 @@ public class MusicActivity extends BaseFragment implements MainTabsActivity.TabF
                 } else if (id == MENU_ADD) {
                     MusicAddSheet.show(MusicActivity.this, null);
                 } else if (id == MENU_NEW_PLAYLIST) {
-                    MusicNewPlaylist.show(MusicActivity.this, null);
+                    presentFragment(MusicEditPlaylistActivity.forNew(null));
                 }
             }
         });
@@ -334,11 +342,14 @@ public class MusicActivity extends BaseFragment implements MainTabsActivity.TabF
         }
     }
 
-    /** Someone started or stopped listening together in a shared playlist: the banner follows. */
+    /** Someone started or stopped listening together in a shared playlist, or its picture changed. */
     @Override
     public void onSessionChanged(MusicLibrary.Playlist p) {
         AndroidUtilities.cancelRunOnUIThread(updateRowsRunnable);
         AndroidUtilities.runOnUIThread(updateRowsRunnable, 150);
+        if (p != null && p == playingPlaylist()) {
+            updateMiniPlayer();
+        }
     }
 
     /** Day and night: rows take their colours when they are made, so they are made again. */
@@ -367,12 +378,20 @@ public class MusicActivity extends BaseFragment implements MainTabsActivity.TabF
         return hasMainTabs ? dp(DialogsActivity.MAIN_TABS_HEIGHT + DialogsActivity.MAIN_TABS_MARGIN) : 0;
     }
 
+    private boolean isMiniPlayerShown() {
+        return miniPlayer != null && miniPlayer.getVisibility() == View.VISIBLE;
+    }
+
+    /** What the mini player takes above the tabs. */
+    public int getMiniPlayerSpace() {
+        return isMiniPlayerShown() ? dp(68) : 0;
+    }
+
     private void updateListPadding() {
         if (listView == null) {
             return;
         }
-        final boolean mini = miniPlayer != null && miniPlayer.getVisibility() == View.VISIBLE;
-        final int extra = (hasMainTabs ? dp(DialogsActivity.MAIN_TABS_HEIGHT_WITH_MARGINS) : 0) + (mini ? dp(68) : 0);
+        final int extra = (hasMainTabs ? dp(DialogsActivity.MAIN_TABS_HEIGHT_WITH_MARGINS) : 0) + getMiniPlayerSpace();
         BaseFragmentSimpleGlass.setListViewParams(listView, mSystemInsets.top, mSystemInsets.bottom, ActionBar.getCurrentActionBarHeight(), extra);
         if (miniPlayer != null) {
             final FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) miniPlayer.getLayoutParams();
@@ -386,6 +405,7 @@ public class MusicActivity extends BaseFragment implements MainTabsActivity.TabF
     @Override
     public void onMusicLibraryChanged() {
         updateRows();
+        updateMiniPlayer();
     }
 
     @Override
@@ -407,7 +427,7 @@ public class MusicActivity extends BaseFragment implements MainTabsActivity.TabF
 
     @Override
     public void onMusicPlayerProgress() {
-        if (miniPlayer != null && miniPlayer.getVisibility() == View.VISIBLE) {
+        if (isMiniPlayerShown()) {
             miniPlayer.updateProgress();
         }
     }
@@ -639,7 +659,7 @@ public class MusicActivity extends BaseFragment implements MainTabsActivity.TabF
                 player.play(MusicPlayer.CONTEXT_LIBRARY, library.getLibraryTracks(), track, 0);
             }
         } else if (row.type == TYPE_PLAYLIST && row.data == null) {
-            MusicNewPlaylist.show(this, null);
+            presentFragment(MusicEditPlaylistActivity.forNew(null));
         } else if (row.type == TYPE_PLAYLIST) {
             openPlaylist((MusicLibrary.Playlist) row.data, false);
         } else if (row.type == TYPE_ARTIST) {
@@ -691,7 +711,7 @@ public class MusicActivity extends BaseFragment implements MainTabsActivity.TabF
 
     void showTrackOptions(View anchor, MusicLibrary.Track track) {
         final ItemOptions options = ItemOptions.makeOptions(this, anchor);
-        options.add(R.drawable.msg_add, getString(R.string.MusicTabAddToPlaylist), () -> MusicNewPlaylist.pickPlaylist(this, Collections.singletonList(track)));
+        options.add(R.drawable.msg_add, getString(R.string.MusicTabAddToPlaylist), () -> MusicPlaylistPicker.show(this, Collections.singletonList(track)));
         if (!track.isFromPhone() && track.dialogId != 0) {
             options.add(R.drawable.msg_message, getString(R.string.MusicTabShowInChat), () -> openMessage(track));
         }
@@ -733,16 +753,17 @@ public class MusicActivity extends BaseFragment implements MainTabsActivity.TabF
         }
     }
 
-    private void openNowPlaying() {
+    /** The playlist the song playing now is played from, or null. */
+    private MusicLibrary.Playlist playingPlaylist() {
         final String ctx = player.getContext();
-        if (ctx != null && ctx.startsWith("playlist:")) {
-            final MusicLibrary.Playlist p = library.getPlaylist(ctx.substring("playlist:".length()));
-            if (p != null) {
-                openPlaylist(p, false);
-                return;
-            }
-        }
-        if (getParentActivity() != null) {
+        return ctx != null && ctx.startsWith("playlist:") ? library.getPlaylist(ctx.substring("playlist:".length())) : null;
+    }
+
+    private void openNowPlaying() {
+        final MusicLibrary.Playlist p = playingPlaylist();
+        if (p != null) {
+            openPlaylist(p, false);
+        } else if (getParentActivity() != null) {
             showDialog(new AudioPlayerAlert(getContext(), getResourceProvider()));
         }
     }
@@ -825,17 +846,10 @@ public class MusicActivity extends BaseFragment implements MainTabsActivity.TabF
 
         void set(MusicLibrary.Track track) {
             title.setText(track.title);
-            final String ctx = player.getContext();
-            CharSequence sub = track.artistName() == null ? getString(R.string.AudioUnknownArtist) : track.artistName();
-            if (ctx != null && ctx.startsWith("playlist:")) {
-                final MusicLibrary.Playlist p = library.getPlaylist(ctx.substring("playlist:".length()));
-                if (p != null) {
-                    sub = sub + ", " + p.title;
-                }
-            }
-            subtitle.setText(sub);
-            final MessageObject messageObject = library.getMessageObject(track);
-            MusicArt.setTrackCover(cover, track, messageObject, 40, 8);
+            final MusicLibrary.Playlist p = playingPlaylist();
+            final String artist = track.artistName() == null ? getString(R.string.AudioUnknownArtist) : track.artistName();
+            subtitle.setText(p == null ? artist : artist + ", " + p.title);
+            MusicArt.setTrackCover(cover, track, library.getMessageObject(track), p, 40, 8);
             playDrawable.setPause(player.isPlaying(), true);
             playButton.setContentDescription(getString(player.isPlaying() ? R.string.AccActionPause : R.string.AccActionPlay));
             invalidate();
@@ -972,7 +986,7 @@ public class MusicActivity extends BaseFragment implements MainTabsActivity.TabF
                     final MusicTrackCell cell = (MusicTrackCell) holder.itemView;
                     final MusicLibrary.Track track = (MusicLibrary.Track) row.data;
                     final String artist = track.artistName() == null ? getString(R.string.AudioUnknownArtist) : track.artistName();
-                    cell.set(track, library.getMessageObject(track), artist, 0, row.divider);
+                    cell.set(track, library.getMessageObject(track), null, artist, 0, row.divider);
                     cell.setCurrent(track == player.currentTrack(), player.isPlaying());
                     cell.setHighlighted(library.recentlyAdded.contains(track.key));
                     cell.menuButton.setOnClickListener(v -> showTrackOptions(v, track));
@@ -983,7 +997,7 @@ public class MusicActivity extends BaseFragment implements MainTabsActivity.TabF
                     if (p == null) {
                         ((MusicRowCell) holder.itemView).setNew(getString(R.string.MusicTabNewPlaylist), row.divider);
                     } else {
-                        ((MusicRowCell) holder.itemView).setPlaylist(p, playlistSubtitle(p), row.divider);
+                        ((MusicRowCell) holder.itemView).setPlaylist(p, MusicFormat.playlistLine(library, p), row.divider);
                     }
                     break;
                 }
@@ -1016,18 +1030,6 @@ public class MusicActivity extends BaseFragment implements MainTabsActivity.TabF
 
     private static boolean opensTab(Row row) {
         return row.type == TYPE_HEADER && row.data instanceof Integer && (Integer) row.data >= 0;
-    }
-
-    CharSequence playlistSubtitle(MusicLibrary.Playlist p) {
-        final List<MusicLibrary.Track> tracks = library.playlistTracks(p);
-        final StringBuilder sb = new StringBuilder(LocaleController.formatPluralString("MusicTabSongsCount", tracks.size()));
-        if (!tracks.isEmpty()) {
-            sb.append(", ").append(MusicLibrary.formatTotal(library.totalDuration(tracks)));
-        }
-        if (p.isShared()) {
-            sb.append(", ").append(LocaleController.formatPluralString("MusicTabMembersCount", p.memberIds.size()));
-        }
-        return sb;
     }
 
     // ------------------------------------------------------------------ views
@@ -1198,10 +1200,11 @@ public class MusicActivity extends BaseFragment implements MainTabsActivity.TabF
                     // keeps its playlist's id, not its place, which is unknown while the shelf is being refreshed.
                     if (position == 0) {
                         card.setNew(getString(R.string.MusicTabNewPlaylist));
-                        card.setOnClickListener(v -> MusicNewPlaylist.show(MusicActivity.this, null));
+                        card.setOnClickListener(v -> presentFragment(MusicEditPlaylistActivity.forNew(null)));
                     } else {
                         final MusicLibrary.Playlist p = items.get(position - 1);
-                        card.set(MusicArt.playlistCover(p, dp(18)), p.title, LocaleController.formatPluralString("MusicTabSongsCount", p.items.size()), p.isShared() ? library.liveListeners(p).size() : -1);
+                        MusicArt.setPlaylistCover(card.image, currentAccount, p, 140, 18);
+                        card.set(p.title, LocaleController.formatPluralString("MusicTabSongsCount", p.items.size()), p.isShared() ? library.liveListeners(p).size() : -1);
                         final String playlistId = p.id;
                         card.setOnClickListener(v -> openPlaylist(playlistId, false));
                     }
@@ -1252,7 +1255,8 @@ public class MusicActivity extends BaseFragment implements MainTabsActivity.TabF
                 @Override
                 public void onBindViewHolder(RecyclerView.ViewHolder holder, int position) {
                     final MusicLibrary.Artist a = items.get(position);
-                    ((CardView) holder.itemView).set(MusicArt.artistCover(a.name), a.name, null, -1);
+                    ((CardView) holder.itemView).image.setImageDrawable(MusicArt.artistCover(a.name));
+                    ((CardView) holder.itemView).set(a.name, null, -1);
                     final String name = a.name;
                     holder.itemView.setOnClickListener(v -> presentFragment(MusicCollectionActivity.forArtist(name)));
                 }
@@ -1280,7 +1284,7 @@ public class MusicActivity extends BaseFragment implements MainTabsActivity.TabF
 
     /** A cover with a title and a subtitle under it; round for artists. */
     private class CardView extends LinearLayout {
-        private final BackupImageView image;
+        final BackupImageView image;
         private final TextView title;
         private final TextView subtitle;
         private final TextView liveBadge;
@@ -1324,8 +1328,7 @@ public class MusicActivity extends BaseFragment implements MainTabsActivity.TabF
             setBackground(Theme.createSimpleSelectorRoundRectDrawable(dp(16), 0, getThemedColor(Theme.key_listSelector)));
         }
 
-        void set(android.graphics.drawable.Drawable cover, CharSequence titleText, CharSequence subtitleText, int live) {
-            image.setImageDrawable(cover);
+        void set(CharSequence titleText, CharSequence subtitleText, int live) {
             title.setText(titleText);
             // A card that showed New playlist (in accent) can come back for a playlist once the shelf scrolls.
             title.setTextColor(getThemedColor(Theme.key_windowBackgroundWhiteBlackText));
@@ -1416,7 +1419,7 @@ public class MusicActivity extends BaseFragment implements MainTabsActivity.TabF
             final int[] hues = MusicArt.huesFor(album.title + album.artist);
             image.setRoundRadius(dp(14));
             if (messageObject != null && (messageObject.audioCover != null || messageObject.getDocument() != null && !messageObject.getDocument().thumbs.isEmpty())) {
-                MusicArt.setTrackCover(image, first, messageObject, 160, 14);
+                MusicArt.setTrackCover(image, first, messageObject, null, 160, 14);
             } else {
                 image.setImageDrawable(new MusicArt.CoverDrawable(hues[0], hues[1], MusicArt.initials(album.title), dp(14)));
             }
