@@ -506,6 +506,35 @@ index e7805d3..d1d7e88 100644
          if (currentPlayList == null) {
              return false;
          }
+diff --git a/TMessagesProj/src/main/java/org/telegram/messenger/MessagesController.java b/TMessagesProj/src/main/java/org/telegram/messenger/MessagesController.java
+index 5e8a3a7..1fd2218 100644
+--- a/TMessagesProj/src/main/java/org/telegram/messenger/MessagesController.java
++++ b/TMessagesProj/src/main/java/org/telegram/messenger/MessagesController.java
+@@ -58,6 +58,8 @@ import org.telegram.SQLite.SQLiteDatabase;
+ import org.telegram.SQLite.SQLiteException;
+ import org.telegram.SQLite.SQLitePreparedStatement;
+ import org.telegram.messenger.browser.Browser;
++import org.telegram.messenger.music.MusicCloud;
++import org.telegram.messenger.music.MusicLibrary;
+ import org.telegram.messenger.support.LongSparseIntArray;
+ import org.telegram.messenger.support.LongSparseLongArray;
+ import org.telegram.messenger.utils.EphemeralMessagesHelper;
+@@ -4379,6 +4381,7 @@ public class MessagesController extends BaseController implements NotificationCe
+     }
+ 
+     public void cleanup() {
++        MusicLibrary.cleanup(currentAccount);
+         getContactsController().cleanup();
+         MediaController.getInstance().cleanup();
+         getNotificationsController().cleanup();
+@@ -14313,6 +14316,7 @@ public class MessagesController extends BaseController implements NotificationCe
+ 
+     public void performLogout(int type) {
+         if (type == 1) {
++            MusicCloud.beforeLogout(currentAccount);
+             GramWalletStorage.wipeForUser(ApplicationLoader.applicationContext, currentAccount, getUserConfig().getClientUserId());
+             unregistedPush();
+             TLRPC.TL_auth_logOut req = new TLRPC.TL_auth_logOut();
 diff --git a/TMessagesProj/src/main/java/org/telegram/messenger/MusicPlayerReceiver.java b/TMessagesProj/src/main/java/org/telegram/messenger/MusicPlayerReceiver.java
 index b2fa7d3..586b2b4 100644
 --- a/TMessagesProj/src/main/java/org/telegram/messenger/MusicPlayerReceiver.java
@@ -538,10 +567,10 @@ index dca0160..36e0aff 100644
      };
 diff --git a/TMessagesProj/src/main/java/org/telegram/messenger/music/MusicCloud.java b/TMessagesProj/src/main/java/org/telegram/messenger/music/MusicCloud.java
 new file mode 100644
-index 0000000..5039432
+index 0000000..6822c17
 --- /dev/null
 +++ b/TMessagesProj/src/main/java/org/telegram/messenger/music/MusicCloud.java
-@@ -0,0 +1,2173 @@
+@@ -0,0 +1,2259 @@
 +/*
 + * Music tab concept for Telegram for Android.
 + * It is licensed under GNU GPL v. 2 or later, like the rest of the app.
@@ -551,6 +580,7 @@ index 0000000..5039432
 +
 +import static org.telegram.messenger.LocaleController.getString;
 +
++import android.content.SharedPreferences;
 +import android.os.SystemClock;
 +import android.text.TextUtils;
 +
@@ -568,6 +598,8 @@ index 0000000..5039432
 +import org.telegram.messenger.UserConfig;
 +import org.telegram.messenger.Utilities;
 +import org.telegram.tgnet.ConnectionsManager;
++import org.telegram.tgnet.RequestDelegate;
++import org.telegram.tgnet.TLMethod;
 +import org.telegram.tgnet.TLObject;
 +import org.telegram.tgnet.TLRPC;
 +import org.telegram.tgnet.tl.TL_update;
@@ -858,12 +890,56 @@ index 0000000..5039432
 +        return cloud;
 +    }
 +
++    /**
++     * The user logs out: the others in a session see at once that they left. Called while the account can still tell them.
++     */
++    public static void beforeLogout(int account) {
++        final MusicCloud cloud = instances[account];
++        if (cloud != null) {
++            cloud.leave(cloud.sessionPlaylist());
++        }
++    }
++
++    /** Its account leaves this phone. See {@link MusicLibrary#cleanup}. */
++    static void cleanup(int account) {
++        final MusicCloud cloud = instances[account];
++        instances[account] = null;
++        if (cloud != null) {
++            cloud.close();
++        }
++        final SharedPreferences prefs = MessagesController.getMainSettings(account);
++        final SharedPreferences.Editor editor = prefs.edit();
++        for (String key : prefs.getAll().keySet()) {
++            if (key.equals(KEY_FALLBACK_LINK) || key.startsWith(KEY_INVITES)) {
++                editor.remove(key);
++            }
++        }
++        editor.apply();
++    }
++
++    /** Set once the server dropped a tg:// link: {@link #LINK_FALLBACK} is used from then on. */
++    private static final String KEY_FALLBACK_LINK = "music_link_fallback";
++    /** Followed by a group's id: its members may add people, see {@link #maybeAllowInvites}. */
++    private static final String KEY_INVITES = "music_invite_";
++    /** What Telegram tells about the groups. */
++    private static final int[] EVENTS = {
++        NotificationCenter.didReceiveNewMessages,
++        NotificationCenter.replaceMessagesObjects,
++        NotificationCenter.messagesDeleted,
++        NotificationCenter.didUpdateReactions,
++        NotificationCenter.updateInterfaces,
++        NotificationCenter.messageReceivedByServer,
++        NotificationCenter.messageSendError
++    };
++
 +    public final int currentAccount;
 +    private final MusicLibrary library;
 +    private final MusicPosting posting;
 +    private final ArrayList<Listener> listeners = new ArrayList<>();
 +    private final HashMap<Long, Runtime> runtimes = new HashMap<>();
 +    private boolean observing;
++    /** Its account logged out: see {@link #send}. */
++    private volatile boolean closed;
 +    private boolean useFallbackLink;
 +    private long lastDiscover;
 +    private final HashSet<Long> checkingChats = new HashSet<>();
@@ -928,15 +1004,10 @@ index 0000000..5039432
 +        observing = true;
 +        measureClock();
 +        deleteLeftoverLogs();
-+        useFallbackLink = MessagesController.getMainSettings(currentAccount).getBoolean("music_link_fallback", false);
-+        final NotificationCenter nc = NotificationCenter.getInstance(currentAccount);
-+        nc.addObserver(this, NotificationCenter.didReceiveNewMessages);
-+        nc.addObserver(this, NotificationCenter.replaceMessagesObjects);
-+        nc.addObserver(this, NotificationCenter.messagesDeleted);
-+        nc.addObserver(this, NotificationCenter.didUpdateReactions);
-+        nc.addObserver(this, NotificationCenter.updateInterfaces);
-+        nc.addObserver(this, NotificationCenter.messageReceivedByServer);
-+        nc.addObserver(this, NotificationCenter.messageSendError);
++        useFallbackLink = MessagesController.getMainSettings(currentAccount).getBoolean(KEY_FALLBACK_LINK, false);
++        for (int event : EVENTS) {
++            NotificationCenter.getInstance(currentAccount).addObserver(this, event);
++        }
 +        // A session this phone hosted before the app restarted cannot go on: close it for the others.
 +        for (MusicLibrary.Playlist p : library.getPlaylists()) {
 +            if (p.isShared()) {
@@ -951,6 +1022,22 @@ index 0000000..5039432
 +            }
 +        }
 +        loadPeople();
++    }
++
++    private void close() {
++        closed = true;
++        if (observing) {
++            for (int event : EVENTS) {
++                NotificationCenter.getInstance(currentAccount).removeObserver(this, event);
++            }
++        }
++        // For good: nothing starts it again.
++        observing = true;
++        sessionChatId = 0;
++        listeners.clear();
++        AndroidUtilities.cancelRunOnUIThread(publishRunnable);
++        AndroidUtilities.cancelRunOnUIThread(heartbeatRunnable);
++        AndroidUtilities.cancelRunOnUIThread(saveOrderRunnable);
 +    }
 +
 +    /**
@@ -1049,6 +1136,31 @@ index 0000000..5039432
 +        return ConnectionsManager.getInstance(currentAccount);
 +    }
 +
++    /**
++     * Sends a request. After a logout nothing is sent: Telegram would keep it and send it once somebody else has logged in,
++     * as if it were theirs. Nor do answers come through that were still on their way: the screens waiting for them are gone.
++     */
++    private void send(TLObject request, RequestDelegate done) {
++        if (!closed) {
++            cm().sendRequest(request, (res, err) -> {
++                if (!closed) {
++                    done.run(res, err);
++                }
++            });
++        }
++    }
++
++    /** The same, with the answer on the UI thread. */
++    private <T extends TLObject> void sendTyped(TLMethod<T> request, Utilities.Callback2<T, TLRPC.TL_error> done) {
++        if (!closed) {
++            cm().sendRequestTyped(request, AndroidUtilities::runOnUIThread, (res, err) -> {
++                if (!closed) {
++                    done.run(res, err);
++                }
++            });
++        }
++    }
++
 +    private long me() {
 +        return UserConfig.getInstance(currentAccount).getClientUserId();
 +    }
@@ -1102,6 +1214,9 @@ index 0000000..5039432
 +
 +    /** Every answer of Telegram's servers carries their time, to the millisecond. */
 +    private void sampleClock(ArrayList<MusicSync.Sample> samples, int left) {
++        if (closed) {
++            return;
++        }
 +        final long sent = SystemClock.elapsedRealtime();
 +        cm().sendRequest(new TLRPC.TL_help_getNearestDc(), (response, error, serverTime) -> {
 +            final long received = SystemClock.elapsedRealtime();
@@ -1164,7 +1279,7 @@ index 0000000..5039432
 +        req.megagroup = true;
 +        req.title = groupTitle(p);
 +        req.about = getString(R.string.MusicTabGroupAbout);
-+        cm().sendRequest(req, (res, err) -> AndroidUtilities.runOnUIThread(() -> {
++        send(req, (res, err) -> AndroidUtilities.runOnUIThread(() -> {
 +            TLRPC.Chat chat = null;
 +            if (res instanceof TLRPC.Updates) {
 +                final TLRPC.Updates updates = (TLRPC.Updates) res;
@@ -1276,8 +1391,8 @@ index 0000000..5039432
 +        if (chat == null || !chat.creator || rt.card == null || rt.card.fromId != me()) {
 +            return;
 +        }
-+        final android.content.SharedPreferences prefs = MessagesController.getMainSettings(currentAccount);
-+        final String key = "music_invite_" + p.chatId;
++        final SharedPreferences prefs = MessagesController.getMainSettings(currentAccount);
++        final String key = KEY_INVITES + p.chatId;
 +        if (!prefs.getBoolean(key, false)) {
 +            prefs.edit().putBoolean(key, true).apply();
 +            allowMembersToInvite(chat);
@@ -1485,7 +1600,7 @@ index 0000000..5039432
 +            req.photo = photo;
 +            request = req;
 +        }
-+        cm().sendRequest(request, (res, err) -> AndroidUtilities.runOnUIThread(() -> {
++        send(request, (res, err) -> AndroidUtilities.runOnUIThread(() -> {
 +            if (res instanceof TLRPC.Updates) {
 +                final TLRPC.Updates updates = (TLRPC.Updates) res;
 +                mc().putChats(updates.chats, false);
@@ -1968,7 +2083,7 @@ index 0000000..5039432
 +            reaction.emoticon = emoji;
 +            req.reaction.add(reaction);
 +        }
-+        cm().sendRequest(req, (res, err) -> {
++        send(req, (res, err) -> {
 +            if (res instanceof TLRPC.Updates) {
 +                mc().processUpdates((TLRPC.Updates) res, false);
 +            } else if (err != null) {
@@ -2012,7 +2127,7 @@ index 0000000..5039432
 +        }
 +        req.flags |= 8;
 +        final long randomId = req.random_id;
-+        cm().sendRequest(req, (res, err) -> AndroidUtilities.runOnUIThread(() -> {
++        send(req, (res, err) -> AndroidUtilities.runOnUIThread(() -> {
 +            TLRPC.Message message = null;
 +            if (res instanceof TLRPC.Updates) {
 +                final TLRPC.Updates updates = (TLRPC.Updates) res;
@@ -2021,7 +2136,7 @@ index 0000000..5039432
 +                if (message != null && parse(message) == null && !useFallbackLink) {
 +                    // The server did not keep the tg:// link: use the web address from now on and send again.
 +                    useFallbackLink = true;
-+                    MessagesController.getMainSettings(currentAccount).edit().putBoolean("music_link_fallback", true).apply();
++                    MessagesController.getMainSettings(currentAccount).edit().putBoolean(KEY_FALLBACK_LINK, true).apply();
 +                    final ArrayList<Integer> ids = new ArrayList<>();
 +                    ids.add(message.id);
 +                    mc().deleteMessages(ids, null, null, -chatId, 0, true, 0);
@@ -2064,7 +2179,7 @@ index 0000000..5039432
 +            req.entities.add(extra);
 +        }
 +        req.flags |= 2048 | 8;
-+        cm().sendRequest(req, (res, err) -> AndroidUtilities.runOnUIThread(() -> {
++        send(req, (res, err) -> AndroidUtilities.runOnUIThread(() -> {
 +            if (res instanceof TLRPC.Updates) {
 +                mc().processUpdates((TLRPC.Updates) res, false);
 +            } else if (err != null && !"MESSAGE_NOT_MODIFIED".equals(err.text)) {
@@ -2177,7 +2292,7 @@ index 0000000..5039432
 +        req.filter = new TLRPC.TL_inputMessagesFilterMusic();
 +        req.limit = 100;
 +        req.offset_id = offsetId;
-+        cm().sendRequestTyped(req, AndroidUtilities::runOnUIThread, (res, err) -> {
++        sendTyped(req, (res, err) -> {
 +            if (res == null) {
 +                if (known && err != null && ("CHANNEL_PRIVATE".equals(err.text) || "CHAT_ID_INVALID".equals(err.text) || "CHANNEL_INVALID".equals(err.text))) {
 +                    // The user left the group or was removed: the playlist is not theirs any more.
@@ -2217,7 +2332,7 @@ index 0000000..5039432
 +        req.q = HASHTAG;
 +        req.filter = new TLRPC.TL_inputMessagesFilterEmpty();
 +        req.limit = 100;
-+        cm().sendRequestTyped(req, AndroidUtilities::runOnUIThread, (res, err) -> {
++        sendTyped(req, (res, err) -> {
 +            if (res != null) {
 +                mc().putUsers(res.users, false);
 +                mc().putChats(res.chats, false);
@@ -2255,7 +2370,7 @@ index 0000000..5039432
 +            req.filter = new TLRPC.TL_channelParticipantsRecent();
 +            req.offset = 0;
 +            req.limit = 200;
-+            cm().sendRequest(req, (res, err) -> AndroidUtilities.runOnUIThread(() -> {
++            send(req, (res, err) -> AndroidUtilities.runOnUIThread(() -> {
 +                if (res instanceof TLRPC.TL_channels_channelParticipants) {
 +                    final TLRPC.TL_channels_channelParticipants r = (TLRPC.TL_channels_channelParticipants) res;
 +                    mc().putUsers(r.users, false);
@@ -2279,7 +2394,7 @@ index 0000000..5039432
 +        } else {
 +            final TLRPC.TL_messages_getFullChat req = new TLRPC.TL_messages_getFullChat();
 +            req.chat_id = p.chatId;
-+            cm().sendRequest(req, (res, err) -> AndroidUtilities.runOnUIThread(() -> {
++            send(req, (res, err) -> AndroidUtilities.runOnUIThread(() -> {
 +                if (res instanceof TLRPC.TL_messages_chatFull) {
 +                    final TLRPC.TL_messages_chatFull r = (TLRPC.TL_messages_chatFull) res;
 +                    mc().putUsers(r.users, false);
@@ -2315,7 +2430,7 @@ index 0000000..5039432
 +        req.filter = new TLRPC.TL_inputMessagesFilterEmpty();
 +        req.offset_peer = new TLRPC.TL_inputPeerEmpty();
 +        req.limit = 100;
-+        cm().sendRequest(req, (response, err) -> AndroidUtilities.runOnUIThread(() -> {
++        send(req, (response, err) -> AndroidUtilities.runOnUIThread(() -> {
 +            if (!(response instanceof TLRPC.messages_Messages)) {
 +                return;
 +            }
@@ -2341,7 +2456,7 @@ index 0000000..5039432
 +        req.q = HASHTAG;
 +        req.filter = new TLRPC.TL_inputMessagesFilterEmpty();
 +        req.limit = 20;
-+        cm().sendRequestTyped(req, AndroidUtilities::runOnUIThread, (res, err) -> {
++        sendTyped(req, (res, err) -> {
 +            checkingChats.remove(chatId);
 +            if (res == null) {
 +                return;
@@ -2717,10 +2832,10 @@ index 0000000..5039432
 +}
 diff --git a/TMessagesProj/src/main/java/org/telegram/messenger/music/MusicLibrary.java b/TMessagesProj/src/main/java/org/telegram/messenger/music/MusicLibrary.java
 new file mode 100644
-index 0000000..912627f
+index 0000000..b677aa0
 --- /dev/null
 +++ b/TMessagesProj/src/main/java/org/telegram/messenger/music/MusicLibrary.java
-@@ -0,0 +1,2212 @@
+@@ -0,0 +1,2311 @@
 +/*
 + * Music tab concept for Telegram for Android.
 + * It is licensed under GNU GPL v. 2 or later, like the rest of the app.
@@ -3028,6 +3143,41 @@ index 0000000..912627f
 +        return library;
 +    }
 +
++    /**
++     * Takes an account's music off this phone: when it logs out, and once more before somebody logs in in its place. Its
++     * shared playlists stay in their groups, where it finds them when it is back. For the UI thread.
++     */
++    public static void cleanup(int account) {
++        final MusicLibrary before = instances[account];
++        final MusicLibrary empty = new MusicLibrary(account);
++        // There is nothing to read for it: the files go in the background, after what is still being written to them.
++        empty.loaded = true;
++        instances[account] = empty;
++        MusicPlayer.cleanup(account);
++        MusicCloud.cleanup(account);
++        if (before != null) {
++            before.close();
++        }
++        MessagesController.getMainSettings(account).edit().remove(KEY_UNFINISHED).apply();
++        final File root = ApplicationLoader.getFilesDirFixed();
++        final File cache = FileLoader.getDirectory(FileLoader.MEDIA_DIR_CACHE);
++        Utilities.globalQueue.postRunnable(() -> deleteFiles(root, cache, account));
++    }
++
++    /**
++     * Deletes the music of accounts that are not on this phone any more: the app was closed in the middle of a logout, or
++     * they logged out in an earlier version, which kept it.
++     */
++    public static void deleteLeftovers() {
++        for (int a = 0; a < UserConfig.MAX_ACCOUNT_COUNT; a++) {
++            final UserConfig config = UserConfig.getInstance(a);
++            // An account that only could not be read this time is still written down.
++            if (!config.isClientActivated() && !config.getPreferences().contains("user")) {
++                cleanup(a);
++            }
++        }
++    }
++
 +    public final int currentAccount;
 +    private final LinkedHashMap<String, Track> tracks = new LinkedHashMap<>();
 +    /** Newest first. */
@@ -3042,9 +3192,25 @@ index 0000000..912627f
 +    private final HashSet<Long> dismissedChats = new HashSet<>();
 +    private static int localMessageId = -1_500_000_000;
 +    private boolean loaded;
++    /** Its account logged out: whatever still holds this library finds nothing in it, and nothing of it is stored again. */
++    private boolean closed;
 +
 +    private MusicLibrary(int account) {
 +        currentAccount = account;
++    }
++
++    private void close() {
++        closed = true;
++        loaded = true;
++        AndroidUtilities.cancelRunOnUIThread(saveRunnable);
++        listeners.clear();
++        tracks.clear();
++        libraryKeys.clear();
++        playlists.clear();
++        playlistOrder.clear();
++        recentlyAdded.clear();
++        dismissedChats.clear();
++        stamps = null;
 +    }
 +
 +    public long me() {
@@ -3056,8 +3222,12 @@ index 0000000..912627f
 +        return id == ME || id == me();
 +    }
 +
++    private static File file(File root, int account) {
++        return new File(root, "music_library_" + account + ".json");
++    }
++
 +    private File file() {
-+        return new File(ApplicationLoader.getFilesDirFixed(), "music_library_" + currentAccount + ".json");
++        return file(ApplicationLoader.getFilesDirFixed(), currentAccount);
 +    }
 +
 +    public void addListener(Listener listener) {
@@ -3113,6 +3283,17 @@ index 0000000..912627f
 +    public boolean isEmpty() {
 +        ensureLoaded();
 +        return libraryKeys.isEmpty() && playlistOrder.isEmpty();
++    }
++
++    /** Whether something here is only on this phone, so that a logout deletes it for good. A shared playlist is in its group. */
++    public boolean hasOnlyHere() {
++        ensureLoaded();
++        for (Playlist p : playlists.values()) {
++            if (!p.isShared()) {
++                return true;
++            }
++        }
++        return !libraryKeys.isEmpty();
 +    }
 +
 +    public List<Playlist> getPlaylists() {
@@ -3749,8 +3930,12 @@ index 0000000..912627f
 +        return pictureKind(p.isShared(), p.photo != null, p.photoPending, ChatObject.hasPhoto(MusicCloud.getInstance(currentAccount).getChat(p)));
 +    }
 +
++    private static File photosDir(File root, int account) {
++        return new File(root, "music_photos_" + account);
++    }
++
 +    private File photosDir() {
-+        return new File(ApplicationLoader.getFilesDirFixed(), "music_photos_" + currentAccount);
++        return photosDir(ApplicationLoader.getFilesDirFixed(), currentAccount);
 +    }
 +
 +    /** The file of the playlist's own picture, or null. */
@@ -3763,6 +3948,9 @@ index 0000000..912627f
 +     * lies in the cache, which can be cleared at any time.
 +     */
 +    public void setPhoto(Playlist p, File source, Runnable done) {
++        if (closed) {
++            return;
++        }
 +        if (source == null) {
 +            setPhoto(p, null);
 +            if (done != null) {
@@ -4642,11 +4830,16 @@ index 0000000..912627f
 +
 +    private void save() {
 +        AndroidUtilities.cancelRunOnUIThread(saveRunnable);
-+        AndroidUtilities.runOnUIThread(saveRunnable, 300);
++        if (!closed) {
++            AndroidUtilities.runOnUIThread(saveRunnable, 300);
++        }
 +    }
 +
 +    /** Stores the library right away, and then runs {@code after}, also when that failed. */
 +    void saveNow(Runnable after) {
++        if (closed) {
++            return;
++        }
 +        String made = null;
 +        try {
 +            made = toJson().toString();
@@ -4683,8 +4876,29 @@ index 0000000..912627f
 +        }
 +    }
 +
++    /** Deletes one account's files: its library, the playlists' pictures, and copies of them that were on their way to a group. */
++    static void deleteFiles(File root, File cache, int account) {
++        final File library = file(root, account);
++        library.delete();
++        unfinished(library).delete();
++        final File photos = photosDir(root, account);
++        final String[] names = photos.list();
++        if (names != null) {
++            for (String name : names) {
++                new File(cache, name).delete();
++                new File(photos, name).delete();
++            }
++        }
++        photos.delete();
++    }
++
++    /** What is written to while the library is being stored. */
++    private static File unfinished(File library) {
++        return new File(library.getPath() + ".tmp");
++    }
++
 +    private static void write(File target, String json) {
-+        final File tmp = new File(target.getPath() + ".tmp");
++        final File tmp = unfinished(target);
 +        try (FileOutputStream out = new FileOutputStream(tmp)) {
 +            out.write(json.getBytes(StandardCharsets.UTF_8));
 +        } catch (Exception e) {
@@ -5067,10 +5281,10 @@ index 0000000..bce4063
 +}
 diff --git a/TMessagesProj/src/main/java/org/telegram/messenger/music/MusicPlayer.java b/TMessagesProj/src/main/java/org/telegram/messenger/music/MusicPlayer.java
 new file mode 100644
-index 0000000..cc0d58e
+index 0000000..5582a8e
 --- /dev/null
 +++ b/TMessagesProj/src/main/java/org/telegram/messenger/music/MusicPlayer.java
-@@ -0,0 +1,871 @@
+@@ -0,0 +1,899 @@
 +/*
 + * Music tab concept for Telegram for Android.
 + * It is licensed under GNU GPL v. 2 or later, like the rest of the app.
@@ -5138,6 +5352,23 @@ index 0000000..cc0d58e
 +        return player;
 +    }
 +
++    /** Its account leaves this phone. See {@link MusicLibrary#cleanup}. */
++    static void cleanup(int account) {
++        final MusicPlayer player = instances[account];
++        instances[account] = null;
++        if (player != null) {
++            player.close();
++        }
++    }
++
++    /** What the app's player tells. */
++    private static final int[] EVENTS = {
++        NotificationCenter.messagePlayingDidStart,
++        NotificationCenter.messagePlayingPlayStateChanged,
++        NotificationCenter.messagePlayingDidReset,
++        NotificationCenter.messagePlayingDidSeek,
++        NotificationCenter.messagePlayingProgressDidChanged
++    };
 +    /** How far a listener may drift from the session before playback is moved back, in seconds. */
 +    private static final double MAX_DRIFT = 1.2;
 +    /** When landing in a session, closer than this counts as there already: a seek would be heard, the gap would not. */
@@ -5217,17 +5448,28 @@ index 0000000..cc0d58e
 +            return;
 +        }
 +        observing = true;
-+        final NotificationCenter nc = NotificationCenter.getInstance(currentAccount);
-+        nc.addObserver(this, NotificationCenter.messagePlayingDidStart);
-+        nc.addObserver(this, NotificationCenter.messagePlayingPlayStateChanged);
-+        nc.addObserver(this, NotificationCenter.messagePlayingDidReset);
-+        nc.addObserver(this, NotificationCenter.messagePlayingDidSeek);
-+        nc.addObserver(this, NotificationCenter.messagePlayingProgressDidChanged);
++        for (int event : EVENTS) {
++            NotificationCenter.getInstance(currentAccount).addObserver(this, event);
++        }
 +        library.addListener(this);
 +        cloud.addListener(this);
 +        cloud.start();
 +    }
 +
++    private void close() {
++        if (observing) {
++            for (int event : EVENTS) {
++                NotificationCenter.getInstance(currentAccount).removeObserver(this, event);
++            }
++        }
++        // For good: nothing starts it again.
++        observing = true;
++        AndroidUtilities.cancelRunOnUIThread(followLater);
++        listeners.clear();
++        queue.clear();
++        queueMessages.clear();
++        context = null;
++    }
 +
 +    /** Player events until then come from a control the user just used here. */
 +    private boolean userActing() {
@@ -7262,19 +7504,47 @@ index 52638cf..d92e686 100644
                                      } else if (url.startsWith("tg:resolve") || url.startsWith("tg://resolve")) {
                                          url = url.replace("tg:resolve", "tg://telegram.org").replace("tg://resolve", "tg://telegram.org");
                                          data = Uri.parse(url);
+diff --git a/TMessagesProj/src/main/java/org/telegram/ui/LogoutActivity.java b/TMessagesProj/src/main/java/org/telegram/ui/LogoutActivity.java
+index 89793ff..3f6543d 100644
+--- a/TMessagesProj/src/main/java/org/telegram/ui/LogoutActivity.java
++++ b/TMessagesProj/src/main/java/org/telegram/ui/LogoutActivity.java
+@@ -33,6 +33,7 @@ import org.telegram.messenger.MessagesController;
+ import org.telegram.messenger.R;
+ import org.telegram.messenger.SharedConfig;
+ import org.telegram.messenger.UserConfig;
++import org.telegram.messenger.music.MusicLibrary;
+ import org.telegram.ui.ActionBar.ActionBar;
+ import org.telegram.ui.ActionBar.AlertDialog;
+ import org.telegram.ui.ActionBar.BaseFragment;
+@@ -219,9 +220,13 @@ public class LogoutActivity extends BaseFragment {
+     }
+ 
+     public void showLogOutDialog(long grams) {
++        String message = grams > 0 ? formatString(R.string.AreYouSureLogoutGrams, GramWallet.formatGramsWithUnit(grams)) : getString(R.string.AreYouSureLogout);
++        if (MusicLibrary.getInstance(currentAccount).hasOnlyHere()) {
++            message += "\n\n" + getString(R.string.MusicTabLogOutNote);
++        }
+         new AlertDialog.Builder(getContext())
+             .setTitle(getString(R.string.LogOut))
+-            .setMessage(AndroidUtilities.replaceTags(grams > 0 ? formatString(R.string.AreYouSureLogoutGrams, GramWallet.formatGramsWithUnit(grams)) : getString(R.string.AreYouSureLogout)))
++            .setMessage(AndroidUtilities.replaceTags(message))
+             .setPositiveButton(getString(R.string.LogOut), (dialogInterface, i) -> {
+                 MessagesController.getInstance(currentAccount).performLogout(1);
+             })
 diff --git a/TMessagesProj/src/main/java/org/telegram/ui/MainTabsActivity.java b/TMessagesProj/src/main/java/org/telegram/ui/MainTabsActivity.java
-index ff1bbd6..9086745 100644
+index ff1bbd6..20906e2 100644
 --- a/TMessagesProj/src/main/java/org/telegram/ui/MainTabsActivity.java
 +++ b/TMessagesProj/src/main/java/org/telegram/ui/MainTabsActivity.java
-@@ -54,6 +54,7 @@ import org.telegram.messenger.R;
+@@ -54,6 +54,8 @@ import org.telegram.messenger.R;
  import org.telegram.messenger.SharedConfig;
  import org.telegram.messenger.UserConfig;
  import org.telegram.messenger.UserObject;
 +import org.telegram.messenger.music.MusicCloud;
++import org.telegram.messenger.music.MusicLibrary;
  import org.telegram.tgnet.TLRPC;
  import org.telegram.ui.ActionBar.ActionBarMenuSubItem;
  import org.telegram.ui.ActionBar.BaseFragment;
-@@ -83,6 +84,7 @@ import org.telegram.utils.glass.source.GlassSourceColor;
+@@ -83,6 +85,7 @@ import org.telegram.utils.glass.source.GlassSourceColor;
  import org.telegram.utils.glass.source.GlassSourceRenderNode;
  import org.telegram.ui.Components.chat.ViewPositionWatcher;
  import org.telegram.ui.Components.glass.GlassTabView;
@@ -7282,7 +7552,7 @@ index ff1bbd6..9086745 100644
  import org.telegram.ui.Stories.recorder.HintView2;
  import org.telegram.ui.Wallet.WalletActivity;
  
-@@ -106,33 +108,36 @@ public class MainTabsActivity extends ViewPagerActivity implements NotificationC
+@@ -106,33 +109,36 @@ public class MainTabsActivity extends ViewPagerActivity implements NotificationC
      private int positionNewsOrContacts() {
          return newsTabShown ? 0 : 1;
      }
@@ -7326,7 +7596,7 @@ index ff1bbd6..9086745 100644
       * {@link #prepareDialogsActivity} places Chats before the fragment is created.
       */
      private boolean newsTabShown, callsTabShown;
-@@ -173,7 +178,9 @@ public class MainTabsActivity extends ViewPagerActivity implements NotificationC
+@@ -173,7 +179,9 @@ public class MainTabsActivity extends ViewPagerActivity implements NotificationC
          Bulletin.Delegate delegate = new Bulletin.Delegate() {
              @Override
              public int getBottomOffset(int tag) {
@@ -7337,7 +7607,7 @@ index ff1bbd6..9086745 100644
              }
          };
  
-@@ -333,7 +340,9 @@ public class MainTabsActivity extends ViewPagerActivity implements NotificationC
+@@ -333,7 +341,9 @@ public class MainTabsActivity extends ViewPagerActivity implements NotificationC
          checkOptionalTabs();
          checkReplacedFragments(false);
  
@@ -7348,7 +7618,7 @@ index ff1bbd6..9086745 100644
      }
  
      private void checkContactsTabBadge() {
-@@ -361,6 +370,9 @@ public class MainTabsActivity extends ViewPagerActivity implements NotificationC
+@@ -361,6 +371,9 @@ public class MainTabsActivity extends ViewPagerActivity implements NotificationC
          if (accountSwitchHint != null) {
              accountSwitchHint.hide();
          }
@@ -7358,7 +7628,7 @@ index ff1bbd6..9086745 100644
      }
  
      @Override
-@@ -377,7 +389,7 @@ public class MainTabsActivity extends ViewPagerActivity implements NotificationC
+@@ -377,7 +390,7 @@ public class MainTabsActivity extends ViewPagerActivity implements NotificationC
          tabs[INDEX_CHATS] = GlassTabView.createMainTab(context, resourceProvider, GlassTabView.TabAnimation.CHATS, R.string.MainTabsChats);
          tabs[INDEX_NEWS] = GlassTabView.createMainTab(context, resourceProvider, GlassTabView.TabAnimation.NEWS, R.string.NewsTitle);
          tabs[INDEX_CONTACTS] = GlassTabView.createMainTab(context, resourceProvider, GlassTabView.TabAnimation.CONTACTS, R.string.MainTabsContacts);
@@ -7367,7 +7637,7 @@ index ff1bbd6..9086745 100644
          tabs[INDEX_CALLS] = GlassTabView.createMainTab(context, resourceProvider, GlassTabView.TabAnimation.CALLS, R.string.MainTabsCalls);
          tabs[INDEX_PROFILE] = GlassTabView.createAvatar(context, resourceProvider, currentAccount, R.string.MainTabsProfile);
          tabs[INDEX_CHATS].setOnLongClickListener(this::openFoldersSelector);
-@@ -812,6 +824,8 @@ public class MainTabsActivity extends ViewPagerActivity implements NotificationC
+@@ -812,6 +825,8 @@ public class MainTabsActivity extends ViewPagerActivity implements NotificationC
              checkReplacedFragments(true);
              if (currentPosition != POSITION_PROFILE) {
                  dropFragmentAtPosition(POSITION_PROFILE);
@@ -7376,7 +7646,7 @@ index ff1bbd6..9086745 100644
              }
              if (pendingFolderId != null && currentPosition == positionChats() && dialogsActivity != null) {
                  dialogsActivity.scrollToFolder(pendingFolderId);
-@@ -893,7 +907,7 @@ public class MainTabsActivity extends ViewPagerActivity implements NotificationC
+@@ -893,7 +908,7 @@ public class MainTabsActivity extends ViewPagerActivity implements NotificationC
              args.putBoolean("needFinishFragment", false);
              args.putBoolean("hasMainTabs", true);
              return new ContactsActivity(args);
@@ -7385,7 +7655,7 @@ index ff1bbd6..9086745 100644
              if (callsTabShown) {
                  Bundle args = new Bundle();
                  args.putBoolean("needFinishFragment", false);
-@@ -902,7 +916,7 @@ public class MainTabsActivity extends ViewPagerActivity implements NotificationC
+@@ -902,7 +917,7 @@ public class MainTabsActivity extends ViewPagerActivity implements NotificationC
              }
              Bundle args = new Bundle();
              args.putBoolean("hasMainTabs", true);
@@ -7394,7 +7664,7 @@ index ff1bbd6..9086745 100644
          } else if (position == positionChats()) {
              Bundle args = new Bundle();
              args.putBoolean("hasMainTabs", true);
-@@ -1092,6 +1106,13 @@ public class MainTabsActivity extends ViewPagerActivity implements NotificationC
+@@ -1092,6 +1107,13 @@ public class MainTabsActivity extends ViewPagerActivity implements NotificationC
              checkContactsTabBadge();
          } else if (id == NotificationCenter.appConfigUpdated || id == NotificationCenter.currentUserPremiumStatusChanged || id == NotificationCenter.callTabsVisibleToggled) {
              checkOptionalTabs(); // news_feed changed (or Premium, for "premium"), or the user's Calls tab
@@ -7408,7 +7678,7 @@ index ff1bbd6..9086745 100644
          }
      }
  
-@@ -1123,7 +1144,7 @@ public class MainTabsActivity extends ViewPagerActivity implements NotificationC
+@@ -1123,7 +1145,7 @@ public class MainTabsActivity extends ViewPagerActivity implements NotificationC
              replaceFragmentAtPosition[1] = replaceFirst;
              replaceFragmentAtPosition[positionNewsOrContacts()] = true;
          }
@@ -7417,7 +7687,7 @@ index ff1bbd6..9086745 100644
          if (fragmentView != null && tabsView != null) {
              checkUi_optionalTabsVisible(fragmentView.isAttachedToWindow());
              checkContactsTabBadge();
-@@ -1173,7 +1194,7 @@ public class MainTabsActivity extends ViewPagerActivity implements NotificationC
+@@ -1173,7 +1195,7 @@ public class MainTabsActivity extends ViewPagerActivity implements NotificationC
          if (tabsView != null) {
              tabsView.setViewVisible(tabs[INDEX_NEWS], newsTabShown, animated);
              tabsView.setViewVisible(tabs[INDEX_CONTACTS], !newsTabShown, animated);
@@ -7426,7 +7696,7 @@ index ff1bbd6..9086745 100644
              tabsView.setViewVisible(tabs[INDEX_CALLS], callsTabShown, animated);
          }
      }
-@@ -1194,6 +1215,7 @@ public class MainTabsActivity extends ViewPagerActivity implements NotificationC
+@@ -1194,6 +1216,7 @@ public class MainTabsActivity extends ViewPagerActivity implements NotificationC
              .add(NotificationCenter.appConfigUpdated)
              .add(NotificationCenter.currentUserPremiumStatusChanged)
              .add(NotificationCenter.callTabsVisibleToggled)
@@ -7434,15 +7704,16 @@ index ff1bbd6..9086745 100644
              .addGlobal(NotificationCenter.appUpdateAvailable)
              .addGlobal(NotificationCenter.appUpdateLoading)
              .addGlobal(NotificationCenter.needSetDayNightTheme);
-@@ -1201,6 +1223,7 @@ public class MainTabsActivity extends ViewPagerActivity implements NotificationC
+@@ -1201,6 +1224,8 @@ public class MainTabsActivity extends ViewPagerActivity implements NotificationC
          // newsTabShown and callsTabShown are set in the constructor (Chats may already be placed); a change since then
          // goes through checkOptionalTabs(), which moves the pages with them
          checkOptionalTabs();
 +        MusicCloud.resume(currentAccount);
++        MusicLibrary.deleteLeftovers();
  
          return super.onFragmentCreate();
      }
-@@ -1354,6 +1377,47 @@ public class MainTabsActivity extends ViewPagerActivity implements NotificationC
+@@ -1354,6 +1379,47 @@ public class MainTabsActivity extends ViewPagerActivity implements NotificationC
          accountSwitchHintShown = true;
      }
  
@@ -15802,10 +16073,10 @@ index 0000000..10e5f5a
 +    }
 +}
 diff --git a/TMessagesProj/src/main/res/values/strings.xml b/TMessagesProj/src/main/res/values/strings.xml
-index da8c1b7..9268053 100644
+index da8c1b7..1a1dea9 100644
 --- a/TMessagesProj/src/main/res/values/strings.xml
 +++ b/TMessagesProj/src/main/res/values/strings.xml
-@@ -12175,4 +12175,168 @@
+@@ -12175,4 +12175,169 @@
      <string name="AdsInfoCompactLaunchTitle">Easy to Launch</string>
      <string name="AdsInfoCompactLaunchText">Anyone can launch ads — even with minimal budgets.</string>
      <string name="AdsInfoCompactButton">Launch your Ad</string>
@@ -15964,6 +16235,7 @@ index da8c1b7..9268053 100644
 +    <string name="MusicTabRemoveShared">Remove from Music</string>
 +    <string name="MusicTabSharedRemoved">Removed %1$s from Music. The group chat stays.</string>
 +    <string name="MusicTabOnlyAdminsEdit">Only the group\'s admins can change a shared playlist\'s name and photo.</string>
++    <string name="MusicTabLogOutNote">Your Music library and the playlists you haven\'t shared are only on this phone. Logging out deletes them.</string>
 +    <string name="MusicTabGroupAbout">A shared playlist. Forward songs here to add them; the Music tab keeps the order and Listening Together.</string>
 +    <string name="MusicTabCardText">A shared playlist: everyone here can add songs, change the order and listen together in the Music tab.</string>
 +    <string name="MusicTabOrderText">Changed the order of the songs</string>
@@ -16198,10 +16470,10 @@ index 0000000..83291bb
 +}
 diff --git a/TMessagesProj/src/test/java/org/telegram/messenger/music/MusicLibraryTest.java b/TMessagesProj/src/test/java/org/telegram/messenger/music/MusicLibraryTest.java
 new file mode 100644
-index 0000000..19e8bd6
+index 0000000..cc6e562
 --- /dev/null
 +++ b/TMessagesProj/src/test/java/org/telegram/messenger/music/MusicLibraryTest.java
-@@ -0,0 +1,258 @@
+@@ -0,0 +1,305 @@
 +/*
 + * Music tab concept for Telegram for Android.
 + * It is licensed under GNU GPL v. 2 or later, like the rest of the app.
@@ -16214,15 +16486,43 @@ index 0000000..19e8bd6
 +import static org.junit.Assert.assertNull;
 +import static org.junit.Assert.assertTrue;
 +
++import org.junit.Rule;
 +import org.junit.Test;
++import org.junit.rules.TemporaryFolder;
 +
++import java.io.File;
++import java.io.IOException;
 +import java.util.ArrayList;
 +import java.util.Arrays;
 +import java.util.Collections;
 +import java.util.List;
 +
-+/** A playlist's songs in their order, on this phone and while it is being shared to a group, and its picture and name. */
++/**
++ * A playlist's songs in their order, on this phone and while it is being shared to a group, its picture and name, and
++ * what a logout deletes.
++ */
 +public class MusicLibraryTest {
++
++    @Rule
++    public final TemporaryFolder folder = new TemporaryFolder();
++
++    private static void make(File dir, String... names) throws IOException {
++        for (String name : names) {
++            final File file = new File(dir, name);
++            file.getParentFile().mkdirs();
++            assertTrue(file.createNewFile());
++        }
++    }
++
++    /** Everything in a folder and the folders in it, sorted. */
++    private static String inside(File dir) {
++        final ArrayList<String> names = new ArrayList<>();
++        for (File file : dir.listFiles()) {
++            names.add(file.isDirectory() ? file.getName() + inside(file) : file.getName());
++        }
++        Collections.sort(names);
++        return names.toString();
++    }
 +
 +    private static MusicLibrary.Item item(String name, String rank, int messageId) {
 +        final MusicLibrary.Item item = new MusicLibrary.Item();
@@ -16266,6 +16566,25 @@ index 0000000..19e8bd6
 +
 +    private static boolean isStamp(MusicLibrary.Track... songs) {
 +        return MusicLibrary.findStamps(Arrays.asList(songs)).contains(7L);
++    }
++
++    @Test
++    public void aLogoutDeletesThatAccountsMusicAndNothingElse() throws IOException {
++        final File root = folder.newFolder("files");
++        final File cache = folder.newFolder("cache");
++        make(root, "music_library_0.json", "music_photos_0/ph_a.jpg", "other.json",
++            "music_library_1.json", "music_library_1.json.tmp", "music_photos_1/ph_b.jpg", "music_photos_1/ph_c.jpg");
++        // One of the pictures was on its way to a group.
++        make(cache, "ph_a.jpg", "ph_b.jpg", "song.mp3");
++        final String othersFiles = "[music_library_0.json, music_photos_0[ph_a.jpg], other.json]";
++        MusicLibrary.deleteFiles(root, cache, 1);
++        assertEquals(othersFiles, inside(root));
++        assertEquals("[ph_a.jpg, song.mp3]", inside(cache));
++        // Again, before the next login, and where nobody ever logged in: there is nothing left to delete.
++        MusicLibrary.deleteFiles(root, cache, 1);
++        MusicLibrary.deleteFiles(root, null, 2);
++        assertEquals(othersFiles, inside(root));
++        assertEquals("[ph_a.jpg, song.mp3]", inside(cache));
 +    }
 +
 +    @Test

@@ -10,15 +10,43 @@ import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
+import org.junit.Rule;
 import org.junit.Test;
+import org.junit.rules.TemporaryFolder;
 
+import java.io.File;
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 
-/** A playlist's songs in their order, on this phone and while it is being shared to a group, and its picture and name. */
+/**
+ * A playlist's songs in their order, on this phone and while it is being shared to a group, its picture and name, and
+ * what a logout deletes.
+ */
 public class MusicLibraryTest {
+
+    @Rule
+    public final TemporaryFolder folder = new TemporaryFolder();
+
+    private static void make(File dir, String... names) throws IOException {
+        for (String name : names) {
+            final File file = new File(dir, name);
+            file.getParentFile().mkdirs();
+            assertTrue(file.createNewFile());
+        }
+    }
+
+    /** Everything in a folder and the folders in it, sorted. */
+    private static String inside(File dir) {
+        final ArrayList<String> names = new ArrayList<>();
+        for (File file : dir.listFiles()) {
+            names.add(file.isDirectory() ? file.getName() + inside(file) : file.getName());
+        }
+        Collections.sort(names);
+        return names.toString();
+    }
 
     private static MusicLibrary.Item item(String name, String rank, int messageId) {
         final MusicLibrary.Item item = new MusicLibrary.Item();
@@ -62,6 +90,25 @@ public class MusicLibraryTest {
 
     private static boolean isStamp(MusicLibrary.Track... songs) {
         return MusicLibrary.findStamps(Arrays.asList(songs)).contains(7L);
+    }
+
+    @Test
+    public void aLogoutDeletesThatAccountsMusicAndNothingElse() throws IOException {
+        final File root = folder.newFolder("files");
+        final File cache = folder.newFolder("cache");
+        make(root, "music_library_0.json", "music_photos_0/ph_a.jpg", "other.json",
+            "music_library_1.json", "music_library_1.json.tmp", "music_photos_1/ph_b.jpg", "music_photos_1/ph_c.jpg");
+        // One of the pictures was on its way to a group.
+        make(cache, "ph_a.jpg", "ph_b.jpg", "song.mp3");
+        final String othersFiles = "[music_library_0.json, music_photos_0[ph_a.jpg], other.json]";
+        MusicLibrary.deleteFiles(root, cache, 1);
+        assertEquals(othersFiles, inside(root));
+        assertEquals("[ph_a.jpg, song.mp3]", inside(cache));
+        // Again, before the next login, and where nobody ever logged in: there is nothing left to delete.
+        MusicLibrary.deleteFiles(root, cache, 1);
+        MusicLibrary.deleteFiles(root, null, 2);
+        assertEquals(othersFiles, inside(root));
+        assertEquals("[ph_a.jpg, song.mp3]", inside(cache));
     }
 
     @Test

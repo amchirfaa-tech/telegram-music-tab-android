@@ -305,6 +305,41 @@ public class MusicLibrary {
         return library;
     }
 
+    /**
+     * Takes an account's music off this phone: when it logs out, and once more before somebody logs in in its place. Its
+     * shared playlists stay in their groups, where it finds them when it is back. For the UI thread.
+     */
+    public static void cleanup(int account) {
+        final MusicLibrary before = instances[account];
+        final MusicLibrary empty = new MusicLibrary(account);
+        // There is nothing to read for it: the files go in the background, after what is still being written to them.
+        empty.loaded = true;
+        instances[account] = empty;
+        MusicPlayer.cleanup(account);
+        MusicCloud.cleanup(account);
+        if (before != null) {
+            before.close();
+        }
+        MessagesController.getMainSettings(account).edit().remove(KEY_UNFINISHED).apply();
+        final File root = ApplicationLoader.getFilesDirFixed();
+        final File cache = FileLoader.getDirectory(FileLoader.MEDIA_DIR_CACHE);
+        Utilities.globalQueue.postRunnable(() -> deleteFiles(root, cache, account));
+    }
+
+    /**
+     * Deletes the music of accounts that are not on this phone any more: the app was closed in the middle of a logout, or
+     * they logged out in an earlier version, which kept it.
+     */
+    public static void deleteLeftovers() {
+        for (int a = 0; a < UserConfig.MAX_ACCOUNT_COUNT; a++) {
+            final UserConfig config = UserConfig.getInstance(a);
+            // An account that only could not be read this time is still written down.
+            if (!config.isClientActivated() && !config.getPreferences().contains("user")) {
+                cleanup(a);
+            }
+        }
+    }
+
     public final int currentAccount;
     private final LinkedHashMap<String, Track> tracks = new LinkedHashMap<>();
     /** Newest first. */
@@ -319,9 +354,25 @@ public class MusicLibrary {
     private final HashSet<Long> dismissedChats = new HashSet<>();
     private static int localMessageId = -1_500_000_000;
     private boolean loaded;
+    /** Its account logged out: whatever still holds this library finds nothing in it, and nothing of it is stored again. */
+    private boolean closed;
 
     private MusicLibrary(int account) {
         currentAccount = account;
+    }
+
+    private void close() {
+        closed = true;
+        loaded = true;
+        AndroidUtilities.cancelRunOnUIThread(saveRunnable);
+        listeners.clear();
+        tracks.clear();
+        libraryKeys.clear();
+        playlists.clear();
+        playlistOrder.clear();
+        recentlyAdded.clear();
+        dismissedChats.clear();
+        stamps = null;
     }
 
     public long me() {
@@ -333,8 +384,12 @@ public class MusicLibrary {
         return id == ME || id == me();
     }
 
+    private static File file(File root, int account) {
+        return new File(root, "music_library_" + account + ".json");
+    }
+
     private File file() {
-        return new File(ApplicationLoader.getFilesDirFixed(), "music_library_" + currentAccount + ".json");
+        return file(ApplicationLoader.getFilesDirFixed(), currentAccount);
     }
 
     public void addListener(Listener listener) {
@@ -390,6 +445,17 @@ public class MusicLibrary {
     public boolean isEmpty() {
         ensureLoaded();
         return libraryKeys.isEmpty() && playlistOrder.isEmpty();
+    }
+
+    /** Whether something here is only on this phone, so that a logout deletes it for good. A shared playlist is in its group. */
+    public boolean hasOnlyHere() {
+        ensureLoaded();
+        for (Playlist p : playlists.values()) {
+            if (!p.isShared()) {
+                return true;
+            }
+        }
+        return !libraryKeys.isEmpty();
     }
 
     public List<Playlist> getPlaylists() {
@@ -1026,8 +1092,12 @@ public class MusicLibrary {
         return pictureKind(p.isShared(), p.photo != null, p.photoPending, ChatObject.hasPhoto(MusicCloud.getInstance(currentAccount).getChat(p)));
     }
 
+    private static File photosDir(File root, int account) {
+        return new File(root, "music_photos_" + account);
+    }
+
     private File photosDir() {
-        return new File(ApplicationLoader.getFilesDirFixed(), "music_photos_" + currentAccount);
+        return photosDir(ApplicationLoader.getFilesDirFixed(), currentAccount);
     }
 
     /** The file of the playlist's own picture, or null. */
@@ -1040,6 +1110,9 @@ public class MusicLibrary {
      * lies in the cache, which can be cleared at any time.
      */
     public void setPhoto(Playlist p, File source, Runnable done) {
+        if (closed) {
+            return;
+        }
         if (source == null) {
             setPhoto(p, null);
             if (done != null) {
@@ -1919,11 +1992,16 @@ public class MusicLibrary {
 
     private void save() {
         AndroidUtilities.cancelRunOnUIThread(saveRunnable);
-        AndroidUtilities.runOnUIThread(saveRunnable, 300);
+        if (!closed) {
+            AndroidUtilities.runOnUIThread(saveRunnable, 300);
+        }
     }
 
     /** Stores the library right away, and then runs {@code after}, also when that failed. */
     void saveNow(Runnable after) {
+        if (closed) {
+            return;
+        }
         String made = null;
         try {
             made = toJson().toString();
@@ -1960,8 +2038,29 @@ public class MusicLibrary {
         }
     }
 
+    /** Deletes one account's files: its library, the playlists' pictures, and copies of them that were on their way to a group. */
+    static void deleteFiles(File root, File cache, int account) {
+        final File library = file(root, account);
+        library.delete();
+        unfinished(library).delete();
+        final File photos = photosDir(root, account);
+        final String[] names = photos.list();
+        if (names != null) {
+            for (String name : names) {
+                new File(cache, name).delete();
+                new File(photos, name).delete();
+            }
+        }
+        photos.delete();
+    }
+
+    /** What is written to while the library is being stored. */
+    private static File unfinished(File library) {
+        return new File(library.getPath() + ".tmp");
+    }
+
     private static void write(File target, String json) {
-        final File tmp = new File(target.getPath() + ".tmp");
+        final File tmp = unfinished(target);
         try (FileOutputStream out = new FileOutputStream(tmp)) {
             out.write(json.getBytes(StandardCharsets.UTF_8));
         } catch (Exception e) {

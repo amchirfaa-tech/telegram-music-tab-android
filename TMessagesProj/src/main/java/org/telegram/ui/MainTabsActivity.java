@@ -55,6 +55,7 @@ import org.telegram.messenger.SharedConfig;
 import org.telegram.messenger.UserConfig;
 import org.telegram.messenger.UserObject;
 import org.telegram.messenger.music.MusicCloud;
+import org.telegram.messenger.music.MusicLibrary;
 import org.telegram.tgnet.TLRPC;
 import org.telegram.ui.ActionBar.ActionBarMenuSubItem;
 import org.telegram.ui.ActionBar.BaseFragment;
@@ -1224,6 +1225,7 @@ public class MainTabsActivity extends ViewPagerActivity implements NotificationC
         // goes through checkOptionalTabs(), which moves the pages with them
         checkOptionalTabs();
         MusicCloud.resume(currentAccount);
+        MusicLibrary.deleteLeftovers();
 
         return super.onFragmentCreate();
     }

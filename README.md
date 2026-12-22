@@ -42,6 +42,7 @@ https://github.com/user-attachments/assets/2c37cd51-c4be-4939-b5b2-4042b878402d
    </p>
 
 5. **Playback is the app's own `MediaController`**, so the music bar in chats, the notification and background playback all keep working.
+6. **Logging out takes an account's music off the phone:** its library, playlists and pictures. Shared playlists stay in their groups, and Music finds them there when you log in again. The rest is only on the phone, so Telegram's log out question now says that it gets deleted.
 
 <p>
   <img src="screenshots/add-music.png" width="32%" alt="The Add music sheet: chats and channels, Saved Messages or files on this phone">
@@ -133,6 +134,7 @@ Tested on the emulator with real groups, made by the app for this and deleted af
 
 Tested on the emulator only, with a simulated second person:
 - Playlist pictures, on shared playlists and on ones that aren't: a cropped photo from the gallery, an emoji picture, changing and removing them, a restart of the app, an upload that fails, and a photo changed on another phone.
+- Telegram's own logout, in an account slot filled with invented music: its library, playlists, pictures and settings are gone, nothing is stored or sent for it afterwards, and the other account on the phone keeps its music.
 - A phone that joins, follows or leads stays within about 0.1 s of the session, also 10 minutes in and across song changes.
 - A call and unplugged headphones pause only that phone, and it comes back to the same point as the others.
 - The playlist screen upright, sideways, on a tablet, in a low split-screen window, and in light and dark mode.
@@ -141,18 +143,19 @@ Tested on the emulator only, with a simulated second person:
 
 | File | Lines | Change |
 | --- | --- | --- |
-| `ui/MainTabsActivity.java` | +78 −14 | Music in the Settings tab's place in both tab layouts, using Telegram's existing Music tab icon; the "Settings moved to Profile" hint; songs still waiting to be posted go on when the app starts; messages show above the mini player |
+| `ui/MainTabsActivity.java` | +80 −14 | Music in the Settings tab's place in both tab layouts, using Telegram's existing Music tab icon; the "Settings moved to Profile" hint; songs still waiting to be posted go on when the app starts, and music of accounts that are no longer on the phone is deleted; messages show above the mini player |
+| `messenger/MessagesController.java`, `ui/LogoutActivity.java` | +10 −1 | Logging out deletes the account's music, and the question before it says so |
 | `ui/LaunchActivity.java` | +11 | `tg://music` links in chats open the playlist in Music, joining a session |
 | `messenger/MediaController.java` | +240 −17 | A list played in its own order, whatever the player's shuffle and order settings, that follows reordering without restarting the song; exact starts and a slightly faster or slower pace for Listening Together; telling a pause by a call or unplugged headphones from the user's own |
 | `MusicPlayerReceiver`, `MusicPlayerService`, `VoIPService`, `AudioPlayerAlert`, `FragmentContextView`, `VideoPlayer` | +17 −6 | Small hooks for that: which pauses are interruptions, no speed setting while listening together |
 | `ui/Components/ImageUpdater.java`, `AvatarConstructorFragment.java` | +4 | Telegram's photo chooser and emoji picture maker, for playlists too |
-| `res/values/strings.xml` | +164 | The feature's English strings |
+| `res/values/strings.xml` | +165 | The feature's English strings |
 | `TMessagesProj/build.gradle`, `TMessagesProj_App/build.gradle` | +5 −3 | `-PeverydayBuild`: a build for daily use, not debuggable and without logs |
-| `messenger/music/` (8 new files) | 6,548 | `MusicCloud` (sharing on groups: control messages, discovery, sessions, member rights, pictures), `MusicPosting` (songs on their way to the group), `MusicLibrary` (library and playlists), `MusicPlayer` and `MusicPace` (playback, and keeping phones on the same point), `MusicSync`, `MusicRanks`, `MusicSearch` |
+| `messenger/music/` (8 new files) | 6,761 | `MusicCloud` (sharing on groups: control messages, discovery, sessions, member rights, pictures), `MusicPosting` (songs on their way to the group), `MusicLibrary` (library and playlists), `MusicPlayer` and `MusicPace` (playback, and keeping phones on the same point), `MusicSync`, `MusicRanks`, `MusicSearch` |
 | `ui/Music/` (19 new files) | 8,197 | The Music tab, the playlist screen with its stage, member bubbles and rising tracklist, playlist pictures and the page to edit them, covers (drawn, cleaned and soft ones), the song picker (chats, Saved Messages, the phone), the Add sheet, artist and album pages |
-| `src/test/.../` (7 new files) | 1,125 | 58 JUnit tests: ranks, sync and pace, search, the library, playlist pictures, posting, the control messages (including damaged or hostile ones) and readable text on covers. Run them with `./gradlew :TMessagesProj:testDebugUnitTest --tests "org.telegram.messenger.music.*" --tests "org.telegram.ui.Music.*"` |
+| `src/test/.../` (7 new files) | 1,172 | 59 JUnit tests: ranks, sync and pace, search, the library, what a logout deletes, playlist pictures, posting, the control messages (including damaged or hostile ones) and readable text on covers. Run them with `./gradlew :TMessagesProj:testDebugUnitTest --tests "org.telegram.messenger.music.*" --tests "org.telegram.ui.Music.*"` |
 
-In all, 48 files and about 16,400 lines. The changed and new Java files are also included under [`TMessagesProj/`](TMessagesProj) for browsing; the strings and Gradle changes are in the patch.
+In all, 50 files and about 16,700 lines. The changed and new Java files are also included under [`TMessagesProj/`](TMessagesProj) for browsing; the strings and Gradle changes are in the patch.
 
 ## Limits
 

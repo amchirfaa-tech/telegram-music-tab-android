@@ -7,6 +7,7 @@ package org.telegram.messenger.music;
 
 import static org.telegram.messenger.LocaleController.getString;
 
+import android.content.SharedPreferences;
 import android.os.SystemClock;
 import android.text.TextUtils;
 
@@ -24,6 +25,8 @@ import org.telegram.messenger.R;
 import org.telegram.messenger.UserConfig;
 import org.telegram.messenger.Utilities;
 import org.telegram.tgnet.ConnectionsManager;
+import org.telegram.tgnet.RequestDelegate;
+import org.telegram.tgnet.TLMethod;
 import org.telegram.tgnet.TLObject;
 import org.telegram.tgnet.TLRPC;
 import org.telegram.tgnet.tl.TL_update;
@@ -314,12 +317,56 @@ public class MusicCloud implements NotificationCenter.NotificationCenterDelegate
         return cloud;
     }
 
+    /**
+     * The user logs out: the others in a session see at once that they left. Called while the account can still tell them.
+     */
+    public static void beforeLogout(int account) {
+        final MusicCloud cloud = instances[account];
+        if (cloud != null) {
+            cloud.leave(cloud.sessionPlaylist());
+        }
+    }
+
+    /** Its account leaves this phone. See {@link MusicLibrary#cleanup}. */
+    static void cleanup(int account) {
+        final MusicCloud cloud = instances[account];
+        instances[account] = null;
+        if (cloud != null) {
+            cloud.close();
+        }
+        final SharedPreferences prefs = MessagesController.getMainSettings(account);
+        final SharedPreferences.Editor editor = prefs.edit();
+        for (String key : prefs.getAll().keySet()) {
+            if (key.equals(KEY_FALLBACK_LINK) || key.startsWith(KEY_INVITES)) {
+                editor.remove(key);
+            }
+        }
+        editor.apply();
+    }
+
+    /** Set once the server dropped a tg:// link: {@link #LINK_FALLBACK} is used from then on. */
+    private static final String KEY_FALLBACK_LINK = "music_link_fallback";
+    /** Followed by a group's id: its members may add people, see {@link #maybeAllowInvites}. */
+    private static final String KEY_INVITES = "music_invite_";
+    /** What Telegram tells about the groups. */
+    private static final int[] EVENTS = {
+        NotificationCenter.didReceiveNewMessages,
+        NotificationCenter.replaceMessagesObjects,
+        NotificationCenter.messagesDeleted,
+        NotificationCenter.didUpdateReactions,
+        NotificationCenter.updateInterfaces,
+        NotificationCenter.messageReceivedByServer,
+        NotificationCenter.messageSendError
+    };
+
     public final int currentAccount;
     private final MusicLibrary library;
     private final MusicPosting posting;
     private final ArrayList<Listener> listeners = new ArrayList<>();
     private final HashMap<Long, Runtime> runtimes = new HashMap<>();
     private boolean observing;
+    /** Its account logged out: see {@link #send}. */
+    private volatile boolean closed;
     private boolean useFallbackLink;
     private long lastDiscover;
     private final HashSet<Long> checkingChats = new HashSet<>();
@@ -384,15 +431,10 @@ public class MusicCloud implements NotificationCenter.NotificationCenterDelegate
         observing = true;
         measureClock();
         deleteLeftoverLogs();
-        useFallbackLink = MessagesController.getMainSettings(currentAccount).getBoolean("music_link_fallback", false);
-        final NotificationCenter nc = NotificationCenter.getInstance(currentAccount);
-        nc.addObserver(this, NotificationCenter.didReceiveNewMessages);
-        nc.addObserver(this, NotificationCenter.replaceMessagesObjects);
-        nc.addObserver(this, NotificationCenter.messagesDeleted);
-        nc.addObserver(this, NotificationCenter.didUpdateReactions);
-        nc.addObserver(this, NotificationCenter.updateInterfaces);
-        nc.addObserver(this, NotificationCenter.messageReceivedByServer);
-        nc.addObserver(this, NotificationCenter.messageSendError);
+        useFallbackLink = MessagesController.getMainSettings(currentAccount).getBoolean(KEY_FALLBACK_LINK, false);
+        for (int event : EVENTS) {
+            NotificationCenter.getInstance(currentAccount).addObserver(this, event);
+        }
         // A session this phone hosted before the app restarted cannot go on: close it for the others.
         for (MusicLibrary.Playlist p : library.getPlaylists()) {
             if (p.isShared()) {
@@ -407,6 +449,22 @@ public class MusicCloud implements NotificationCenter.NotificationCenterDelegate
             }
         }
         loadPeople();
+    }
+
+    private void close() {
+        closed = true;
+        if (observing) {
+            for (int event : EVENTS) {
+                NotificationCenter.getInstance(currentAccount).removeObserver(this, event);
+            }
+        }
+        // For good: nothing starts it again.
+        observing = true;
+        sessionChatId = 0;
+        listeners.clear();
+        AndroidUtilities.cancelRunOnUIThread(publishRunnable);
+        AndroidUtilities.cancelRunOnUIThread(heartbeatRunnable);
+        AndroidUtilities.cancelRunOnUIThread(saveOrderRunnable);
     }
 
     /**
@@ -505,6 +563,31 @@ public class MusicCloud implements NotificationCenter.NotificationCenterDelegate
         return ConnectionsManager.getInstance(currentAccount);
     }
 
+    /**
+     * Sends a request. After a logout nothing is sent: Telegram would keep it and send it once somebody else has logged in,
+     * as if it were theirs. Nor do answers come through that were still on their way: the screens waiting for them are gone.
+     */
+    private void send(TLObject request, RequestDelegate done) {
+        if (!closed) {
+            cm().sendRequest(request, (res, err) -> {
+                if (!closed) {
+                    done.run(res, err);
+                }
+            });
+        }
+    }
+
+    /** The same, with the answer on the UI thread. */
+    private <T extends TLObject> void sendTyped(TLMethod<T> request, Utilities.Callback2<T, TLRPC.TL_error> done) {
+        if (!closed) {
+            cm().sendRequestTyped(request, AndroidUtilities::runOnUIThread, (res, err) -> {
+                if (!closed) {
+                    done.run(res, err);
+                }
+            });
+        }
+    }
+
     private long me() {
         return UserConfig.getInstance(currentAccount).getClientUserId();
     }
@@ -558,6 +641,9 @@ public class MusicCloud implements NotificationCenter.NotificationCenterDelegate
 
     /** Every answer of Telegram's servers carries their time, to the millisecond. */
     private void sampleClock(ArrayList<MusicSync.Sample> samples, int left) {
+        if (closed) {
+            return;
+        }
         final long sent = SystemClock.elapsedRealtime();
         cm().sendRequest(new TLRPC.TL_help_getNearestDc(), (response, error, serverTime) -> {
             final long received = SystemClock.elapsedRealtime();
@@ -620,7 +706,7 @@ public class MusicCloud implements NotificationCenter.NotificationCenterDelegate
         req.megagroup = true;
         req.title = groupTitle(p);
         req.about = getString(R.string.MusicTabGroupAbout);
-        cm().sendRequest(req, (res, err) -> AndroidUtilities.runOnUIThread(() -> {
+        send(req, (res, err) -> AndroidUtilities.runOnUIThread(() -> {
             TLRPC.Chat chat = null;
             if (res instanceof TLRPC.Updates) {
                 final TLRPC.Updates updates = (TLRPC.Updates) res;
@@ -732,8 +818,8 @@ public class MusicCloud implements NotificationCenter.NotificationCenterDelegate
         if (chat == null || !chat.creator || rt.card == null || rt.card.fromId != me()) {
             return;
         }
-        final android.content.SharedPreferences prefs = MessagesController.getMainSettings(currentAccount);
-        final String key = "music_invite_" + p.chatId;
+        final SharedPreferences prefs = MessagesController.getMainSettings(currentAccount);
+        final String key = KEY_INVITES + p.chatId;
         if (!prefs.getBoolean(key, false)) {
             prefs.edit().putBoolean(key, true).apply();
             allowMembersToInvite(chat);
@@ -941,7 +1027,7 @@ public class MusicCloud implements NotificationCenter.NotificationCenterDelegate
             req.photo = photo;
             request = req;
         }
-        cm().sendRequest(request, (res, err) -> AndroidUtilities.runOnUIThread(() -> {
+        send(request, (res, err) -> AndroidUtilities.runOnUIThread(() -> {
             if (res instanceof TLRPC.Updates) {
                 final TLRPC.Updates updates = (TLRPC.Updates) res;
                 mc().putChats(updates.chats, false);
@@ -1424,7 +1510,7 @@ public class MusicCloud implements NotificationCenter.NotificationCenterDelegate
             reaction.emoticon = emoji;
             req.reaction.add(reaction);
         }
-        cm().sendRequest(req, (res, err) -> {
+        send(req, (res, err) -> {
             if (res instanceof TLRPC.Updates) {
                 mc().processUpdates((TLRPC.Updates) res, false);
             } else if (err != null) {
@@ -1468,7 +1554,7 @@ public class MusicCloud implements NotificationCenter.NotificationCenterDelegate
         }
         req.flags |= 8;
         final long randomId = req.random_id;
-        cm().sendRequest(req, (res, err) -> AndroidUtilities.runOnUIThread(() -> {
+        send(req, (res, err) -> AndroidUtilities.runOnUIThread(() -> {
             TLRPC.Message message = null;
             if (res instanceof TLRPC.Updates) {
                 final TLRPC.Updates updates = (TLRPC.Updates) res;
@@ -1477,7 +1563,7 @@ public class MusicCloud implements NotificationCenter.NotificationCenterDelegate
                 if (message != null && parse(message) == null && !useFallbackLink) {
                     // The server did not keep the tg:// link: use the web address from now on and send again.
                     useFallbackLink = true;
-                    MessagesController.getMainSettings(currentAccount).edit().putBoolean("music_link_fallback", true).apply();
+                    MessagesController.getMainSettings(currentAccount).edit().putBoolean(KEY_FALLBACK_LINK, true).apply();
                     final ArrayList<Integer> ids = new ArrayList<>();
                     ids.add(message.id);
                     mc().deleteMessages(ids, null, null, -chatId, 0, true, 0);
@@ -1520,7 +1606,7 @@ public class MusicCloud implements NotificationCenter.NotificationCenterDelegate
             req.entities.add(extra);
         }
         req.flags |= 2048 | 8;
-        cm().sendRequest(req, (res, err) -> AndroidUtilities.runOnUIThread(() -> {
+        send(req, (res, err) -> AndroidUtilities.runOnUIThread(() -> {
             if (res instanceof TLRPC.Updates) {
                 mc().processUpdates((TLRPC.Updates) res, false);
             } else if (err != null && !"MESSAGE_NOT_MODIFIED".equals(err.text)) {
@@ -1633,7 +1719,7 @@ public class MusicCloud implements NotificationCenter.NotificationCenterDelegate
         req.filter = new TLRPC.TL_inputMessagesFilterMusic();
         req.limit = 100;
         req.offset_id = offsetId;
-        cm().sendRequestTyped(req, AndroidUtilities::runOnUIThread, (res, err) -> {
+        sendTyped(req, (res, err) -> {
             if (res == null) {
                 if (known && err != null && ("CHANNEL_PRIVATE".equals(err.text) || "CHAT_ID_INVALID".equals(err.text) || "CHANNEL_INVALID".equals(err.text))) {
                     // The user left the group or was removed: the playlist is not theirs any more.
@@ -1673,7 +1759,7 @@ public class MusicCloud implements NotificationCenter.NotificationCenterDelegate
         req.q = HASHTAG;
         req.filter = new TLRPC.TL_inputMessagesFilterEmpty();
         req.limit = 100;
-        cm().sendRequestTyped(req, AndroidUtilities::runOnUIThread, (res, err) -> {
+        sendTyped(req, (res, err) -> {
             if (res != null) {
                 mc().putUsers(res.users, false);
                 mc().putChats(res.chats, false);
@@ -1711,7 +1797,7 @@ public class MusicCloud implements NotificationCenter.NotificationCenterDelegate
             req.filter = new TLRPC.TL_channelParticipantsRecent();
             req.offset = 0;
             req.limit = 200;
-            cm().sendRequest(req, (res, err) -> AndroidUtilities.runOnUIThread(() -> {
+            send(req, (res, err) -> AndroidUtilities.runOnUIThread(() -> {
                 if (res instanceof TLRPC.TL_channels_channelParticipants) {
                     final TLRPC.TL_channels_channelParticipants r = (TLRPC.TL_channels_channelParticipants) res;
                     mc().putUsers(r.users, false);
@@ -1735,7 +1821,7 @@ public class MusicCloud implements NotificationCenter.NotificationCenterDelegate
         } else {
             final TLRPC.TL_messages_getFullChat req = new TLRPC.TL_messages_getFullChat();
             req.chat_id = p.chatId;
-            cm().sendRequest(req, (res, err) -> AndroidUtilities.runOnUIThread(() -> {
+            send(req, (res, err) -> AndroidUtilities.runOnUIThread(() -> {
                 if (res instanceof TLRPC.TL_messages_chatFull) {
                     final TLRPC.TL_messages_chatFull r = (TLRPC.TL_messages_chatFull) res;
                     mc().putUsers(r.users, false);
@@ -1771,7 +1857,7 @@ public class MusicCloud implements NotificationCenter.NotificationCenterDelegate
         req.filter = new TLRPC.TL_inputMessagesFilterEmpty();
         req.offset_peer = new TLRPC.TL_inputPeerEmpty();
         req.limit = 100;
-        cm().sendRequest(req, (response, err) -> AndroidUtilities.runOnUIThread(() -> {
+        send(req, (response, err) -> AndroidUtilities.runOnUIThread(() -> {
             if (!(response instanceof TLRPC.messages_Messages)) {
                 return;
             }
@@ -1797,7 +1883,7 @@ public class MusicCloud implements NotificationCenter.NotificationCenterDelegate
         req.q = HASHTAG;
         req.filter = new TLRPC.TL_inputMessagesFilterEmpty();
         req.limit = 20;
-        cm().sendRequestTyped(req, AndroidUtilities::runOnUIThread, (res, err) -> {
+        sendTyped(req, (res, err) -> {
             checkingChats.remove(chatId);
             if (res == null) {
                 return;

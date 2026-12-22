@@ -65,6 +65,23 @@ public class MusicPlayer implements NotificationCenter.NotificationCenterDelegat
         return player;
     }
 
+    /** Its account leaves this phone. See {@link MusicLibrary#cleanup}. */
+    static void cleanup(int account) {
+        final MusicPlayer player = instances[account];
+        instances[account] = null;
+        if (player != null) {
+            player.close();
+        }
+    }
+
+    /** What the app's player tells. */
+    private static final int[] EVENTS = {
+        NotificationCenter.messagePlayingDidStart,
+        NotificationCenter.messagePlayingPlayStateChanged,
+        NotificationCenter.messagePlayingDidReset,
+        NotificationCenter.messagePlayingDidSeek,
+        NotificationCenter.messagePlayingProgressDidChanged
+    };
     /** How far a listener may drift from the session before playback is moved back, in seconds. */
     private static final double MAX_DRIFT = 1.2;
     /** When landing in a session, closer than this counts as there already: a seek would be heard, the gap would not. */
@@ -144,17 +161,28 @@ public class MusicPlayer implements NotificationCenter.NotificationCenterDelegat
             return;
         }
         observing = true;
-        final NotificationCenter nc = NotificationCenter.getInstance(currentAccount);
-        nc.addObserver(this, NotificationCenter.messagePlayingDidStart);
-        nc.addObserver(this, NotificationCenter.messagePlayingPlayStateChanged);
-        nc.addObserver(this, NotificationCenter.messagePlayingDidReset);
-        nc.addObserver(this, NotificationCenter.messagePlayingDidSeek);
-        nc.addObserver(this, NotificationCenter.messagePlayingProgressDidChanged);
+        for (int event : EVENTS) {
+            NotificationCenter.getInstance(currentAccount).addObserver(this, event);
+        }
         library.addListener(this);
         cloud.addListener(this);
         cloud.start();
     }
 
+    private void close() {
+        if (observing) {
+            for (int event : EVENTS) {
+                NotificationCenter.getInstance(currentAccount).removeObserver(this, event);
+            }
+        }
+        // For good: nothing starts it again.
+        observing = true;
+        AndroidUtilities.cancelRunOnUIThread(followLater);
+        listeners.clear();
+        queue.clear();
+        queueMessages.clear();
+        context = null;
+    }
 
     /** Player events until then come from a control the user just used here. */
     private boolean userActing() {
